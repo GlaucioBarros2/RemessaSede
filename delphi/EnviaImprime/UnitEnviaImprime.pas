@@ -31,6 +31,8 @@ type
     ProgressBar1: TProgressBar;
     RvSystemDanfe: TRvSystem;
     RvRenderPDF1: TRvRenderPDF;
+    PopupMenu1: TPopupMenu;
+    ReemiteNFe1: TMenuItem;
     procedure DBGrid1DrawColumnCell(Sender: TObject; const Rect: TRect;
       DataCol: Integer; Column: TColumn; State: TGridDrawState);
     procedure btCertificadoClick(Sender: TObject);
@@ -53,6 +55,7 @@ type
     procedure ckbProcessamentoClick(Sender: TObject);
     procedure RvSystemDanfeNewPage(Sender: TObject);
     procedure BitBtn2Click(Sender: TObject);
+    procedure ReemiteNFe1Click(Sender: TObject);
   private
     function Right(cTexto:string; Tam:integer):string;
     function Par(Cod:Integer):Boolean;
@@ -336,8 +339,8 @@ begin
 
   // recebe o caminho de onde esta executando o aplicativo
   // cDir := extractFilepath(application.exename);
-  //cDir := 'c:\DATANET\FONTES';
-  cDir := 'f:\DATANET';
+  cDir := 'c:\DATANET\FONTES';
+  //cDir := 'f:\DATANET';
 
   cArquivo := '';
   if Pos('SEDE DAS',DM.ATCadEmpNOMEMP.AsString) <> 0 then
@@ -2666,6 +2669,24 @@ begin
 
     ProgressBar1.Position := 0;
     BitBtn2.Enabled := True;
+end;
+
+procedure TFormEnviaImprime.ReemiteNFe1Click(Sender: TObject);
+begin
+  if dm.ATCadPd1NUMPROTOC.AsString <> '' then
+    begin
+      dm.ATCadPd1.Edit;
+      dm.ATCadPd1IMPDANFE.AsString := '';
+      dm.ATCadPd1.Post;
+
+      ckbAutorizados.Checked := False;
+      ckbImpresso.Checked    := False;
+
+      ckbProcessamento.Checked := true;
+      DBGrid1Enter(Sender);  // filtra somentes a reemissoes
+      DBGrid1.SetFocus;
+    end;
+
 end;
 
 end.
