@@ -1203,11 +1203,11 @@ begin
                   nSeqItem := nSeqItem + 1;
                   // confere a ordem: o item impresso deve ser o n-esimo <det> do XML (compara cProd)
                   if gTemIBS and (not lAvisoOrdem) and (ProdItemXML(nSeqItem) <> '') and
-                     (SoCodigo(ProdItemXML(nSeqItem)) <> SoCodigo(DM.ATCadPd2CODPRO.AsString+DM.ATCadProOPCAO.AsString)) then
+                     (SoCodigo(ProdItemXML(nSeqItem)) <> SoCodigo(DM.ATCadPd2CODPRO.AsString)) then
                     begin
                       lAvisoOrdem := True;
                       recebetotaisnota('ATENCAO: IBS/CBS do item '+IntToStr(nSeqItem)+' pode nao corresponder ao XML (cProd '+
-                                       ProdItemXML(nSeqItem)+' x '+DM.ATCadPd2CODPRO.AsString+DM.ATCadProOPCAO.AsString+')');
+                                       ProdItemXML(nSeqItem)+' x '+DM.ATCadPd2CODPRO.AsString+')');
                     end;
                   ColunasItens(TBaseReport(Sender),nLinha-0.27,nLinha+0.03);
                   if gTemIBS then
