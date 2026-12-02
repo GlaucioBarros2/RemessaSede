@@ -76,6 +76,7 @@ type
     function  LinhasPorItem:Integer;
     function  ItensPorPagina(lPrimeira:Boolean):Integer;
     function  LinhaItemIBS(nSeq:Integer):string;
+    function  ProdItemXML(nSeq:Integer):string;
     procedure ColunasItens(R:TBaseReport; yIni,yFim:Double);
   end;
 
@@ -95,7 +96,7 @@ var
   gDesl:Double;     // altura extra (cm) do bloco 'TOTAL DO IBS / CBS / IS' (0 = XML sem IBS/CBS)
   gCRT,gvCBS,gvIBSUF,gvIBSMun,gvIS:string;
   gvIBSMono,gvCBSMono,gvIBSMonoRet,gvCBSMonoRet:string;
-  gItensIBS:TStringList;
+  gItensIBS,gItensProd:TStringList;
 implementation
 
 Uses DB, UnitDM;
@@ -146,6 +147,16 @@ begin
   R := No.selectSingleNode(XPath);
   if (VarType(R) = varDispatch) and (TVarData(R).VDispatch <> nil) then
     Result := Trim(VarToStr(R.text));
+end;
+
+// normaliza codigo de produto para comparacao (sem pontos/espacos, maiusculo)
+function SoCodigo(const S: string): string;
+var i: Integer;
+begin
+  Result := '';
+  for i := 1 to Length(S) do
+    if not (S[i] in ['.',' ','-']) then
+      Result := Result + UpCase(S[i]);
 end;
 
 procedure TFormEnviaImprime.DBGrid1DrawColumnCell(Sender: TObject;
@@ -718,6 +729,7 @@ var
   nTotIteNot,nFator,nLinha:real;
   nResultado,nPreVenda:Real;
   nSeqItem:Integer;
+  lAvisoOrdem:Boolean;
   y,nTotBas,TamCam,LtQtdeFat:integer;
   Bitmap:TBitmap;
   cNotaIni,cNotaFin,menspro,letras,cChave,cLinhaBas:string;
@@ -1079,6 +1091,7 @@ begin
 
           nTotItens := 0;
           nSeqItem  := 0;
+          lAvisoOrdem := False;
           nFator    := 0.8;     // usado para pular linha a cada 0.3 milimetros
 
           letras  := '';
@@ -1188,6 +1201,14 @@ begin
 
                   // colunas da linha principal do item + 2a linha com IBS/CBS/IS (NT 4.3)
                   nSeqItem := nSeqItem + 1;
+                  // confere a ordem: o item impresso deve ser o n-esimo <det> do XML (compara cProd)
+                  if gTemIBS and (not lAvisoOrdem) and (ProdItemXML(nSeqItem) <> '') and
+                     (SoCodigo(ProdItemXML(nSeqItem)) <> SoCodigo(DM.ATCadPd2CODPRO.AsString+DM.ATCadProOPCAO.AsString)) then
+                    begin
+                      lAvisoOrdem := True;
+                      recebetotaisnota('ATENCAO: IBS/CBS do item '+IntToStr(nSeqItem)+' pode nao corresponder ao XML (cProd '+
+                                       ProdItemXML(nSeqItem)+' x '+DM.ATCadPd2CODPRO.AsString+DM.ATCadProOPCAO.AsString+')');
+                    end;
                   ColunasItens(TBaseReport(Sender),nLinha-0.27,nLinha+0.03);
                   if gTemIBS then
                     begin
@@ -1364,7 +1385,10 @@ begin
 
   if gItensIBS = nil then
     gItensIBS := TStringList.Create;
+  if gItensProd = nil then
+    gItensProd := TStringList.Create;
   gItensIBS.Clear;
+  gItensProd.Clear;
   gTemIBS := False;  gTemMono := False;  gDesl := 0;
   gCRT := '';  gvCBS := '';  gvIBSUF := '';  gvIBSMun := '';  gvIS := '';
   gvIBSMono := '';  gvCBSMono := '';  gvIBSMonoRet := '';  gvCBSMonoRet := '';
@@ -1428,6 +1452,7 @@ begin
                      ' '+Aliq(TextoNo(Det,'n:imposto/n:IS/n:pIS'))+
                      ' '+Moeda(TextoNo(Det,'n:imposto/n:IS/n:vIS'));
         gItensIBS.Add(cL);
+        gItensProd.Add(TextoNo(Det,'n:prod/n:cProd'));
       end;
 
     if gTemIBS then
@@ -1440,6 +1465,7 @@ begin
   except
     gTemIBS := False;  gTemMono := False;  gDesl := 0;
     gItensIBS.Clear;
+    gItensProd.Clear;
   end;
 end;
 
@@ -1456,6 +1482,13 @@ begin
     Result := Trunc((22.2-(13.6+gDesl))/(0.3*LinhasPorItem))+1
   else
     Result := Trunc((22.8-6.8)/(0.3*LinhasPorItem))+1;
+end;
+
+function TFormEnviaImprime.ProdItemXML(nSeq: Integer): string;
+begin
+  Result := '';
+  if (gItensProd <> nil) and (nSeq >= 1) and (nSeq <= gItensProd.Count) then
+    Result := gItensProd[nSeq-1];
 end;
 
 function TFormEnviaImprime.LinhaItemIBS(nSeq: Integer): string;
