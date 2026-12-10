@@ -7,7 +7,7 @@ uses
   Dialogs, Grids, DBGrids, ExtCtrls, StdCtrls, Buttons, NFe_Util_2G_TLB,
   ComCtrls, RpRender, RpRenderPDF, RpDefine, RpBase, RpSystem, rpbars,
   RpCon, RpConDS, RpRave,
-  shellapi, RPDevice, Mask, DBCtrls, Menus;
+  shellapi, RPDevice, Mask, DBCtrls, Menus, ComObj;
 
 type
   TFormEnviaImprime = class(TForm)
@@ -83,6 +83,1229 @@ implementation
 Uses UnitDM, DB;
 
 {$R *.dfm}
+
+{ ======================================================================== }
+{ DANFE por codigo - A4 paisagem - NT 2026.010 (IBS / CBS / IS)            }
+{ Todas as informacoes do DANFE vem do XML autorizado da nota (nfeProc).   }
+{ Itens impressos na ordem dos elementos <det> do XML.                     }
+{ ======================================================================== }
+
+const
+  kPrintXYBaseline = True;   // True: o Y do PrintXY e a linha de base do texto
+  kX0      = 0.6;            // margem esquerda do corpo (cm)
+  kX1      = 26.9;           // margem direita do corpo (cm)
+  kYTop    = 0.5;            // topo da folha
+  kYBottom = 20.5;           // fim util da folha
+  kYAdic   = 17.2;           // topo de "Dados adicionais" (ultima folha)
+  kRowH    = 0.55;           // altura de uma linha de campos
+  kTitH    = 0.32;           // altura da barra de titulo
+  kEmailEmit = 'Email: mercantil.medicamentos@outlook.com';
+  // colunas da tabela de itens: descr | CST/CFOP | QTD | UNIT | TOTAL | BASES | ALIQ | VALORES | fim
+  kCols: array[1..9] of Double = (0.6, 9.6, 11.0, 12.9, 14.6, 16.3, 19.3, 23.0, 26.9);
+
+type
+  TXN     = OleVariant;
+  TXNList = OleVariant;
+
+  TDnfCtx = record
+    Arq: string;               // caminho do XML autorizado
+    Xml: TXN;                  // documento
+    InfNFe: TXN;               // no infNFe
+    Dets: TXNList;             // lista de <det>, na ordem do XML
+    NDet: Integer;
+    Marca: array of string;    // marca (A),(B).. de cada item
+    Matriz: array[1..10] of string;
+    MsgPrinc: string;
+    ChaveDB: string;
+    ProtDB: string;
+    NotaDB: string;
+  end;
+
+var
+  gDry: Boolean;               // True = apenas mede (nao desenha)
+  gSize: Integer;              // tamanho da fonte atual (pt)
+
+{ ---------------- numeros / formatos ---------------- }
+
+function DnfNum(const S: string): Double;
+var
+  i: Integer;
+  v, esc: Double;
+  neg, dot: Boolean;
+begin
+  v := 0;
+  esc := 1;
+  neg := False;
+  dot := False;
+  for i := 1 to Length(S) do
+    begin
+      if S[i] = '-' then
+        neg := True
+      else if S[i] = '.' then
+        dot := True
+      else if (S[i] >= '0') and (S[i] <= '9') then
+        begin
+          v := v * 10 + (Ord(S[i]) - 48);
+          if dot then esc := esc * 10;
+        end;
+    end;
+  Result := v / esc;
+  if neg then Result := -Result;
+end;
+
+// formata numero do XML (ponto decimal) -> 1.234,56
+function DnfFmt(const S: string; Casas: Integer; Milhar: Boolean): string;
+var
+  v: Double;
+  m, c, ip, fp: Int64;
+  k, n: Integer;
+  si, sf: string;
+  neg: Boolean;
+begin
+  Result := '';
+  if Trim(S) = '' then Exit;
+  v := DnfNum(S);
+  neg := v < 0;
+  if neg then v := -v;
+  m := 1;
+  for k := 1 to Casas do m := m * 10;
+  c := Round(v * m);
+  ip := c div m;
+  fp := c mod m;
+  si := IntToStr(ip);
+  if Milhar then
+    begin
+      sf := '';
+      n := 0;
+      for k := Length(si) downto 1 do
+        begin
+          sf := si[k] + sf;
+          Inc(n);
+          if (n mod 3 = 0) and (k > 1) then sf := '.' + sf;
+        end;
+      si := sf;
+    end;
+  Result := si;
+  if Casas > 0 then
+    begin
+      sf := IntToStr(fp);
+      while Length(sf) < Casas do sf := '0' + sf;
+      Result := Result + ',' + sf;
+    end;
+  if neg then Result := '-' + Result;
+end;
+
+// casas decimais variaveis (minimo MinC, maximo MaxC)
+function DnfFmtV(const S: string; MinC, MaxC: Integer): string;
+begin
+  Result := DnfFmt(S, MaxC, True);
+  if Result = '' then Exit;
+  while (MaxC > MinC) and (Result[Length(Result)] = '0') do
+    begin
+      Delete(Result, Length(Result), 1);
+      Dec(MaxC);
+    end;
+  if Result[Length(Result)] = ',' then
+    Delete(Result, Length(Result), 1);
+end;
+
+function DnfPerc(const S: string): string;
+begin
+  if Trim(S) = '' then Result := '' else Result := DnfFmtV(S, 2, 4) + '%';
+end;
+
+function DnfData(const S: string): string;      // 2011-03-21T... -> 21/03/2011
+begin
+  if Length(S) >= 10 then
+    Result := Copy(S, 9, 2) + '/' + Copy(S, 6, 2) + '/' + Copy(S, 1, 4)
+  else
+    Result := '';
+end;
+
+function DnfHora(const S: string): string;      // 2011-03-21T21:58:48 -> 21:58:48
+begin
+  if Length(S) >= 19 then Result := Copy(S, 12, 8) else Result := '';
+end;
+
+function DnfDoc(const S: string): string;       // CNPJ / CPF
+begin
+  if Length(S) = 14 then
+    Result := Copy(S,1,2)+'.'+Copy(S,3,3)+'.'+Copy(S,6,3)+'/'+Copy(S,9,4)+'-'+Copy(S,13,2)
+  else if Length(S) = 11 then
+    Result := Copy(S,1,3)+'.'+Copy(S,4,3)+'.'+Copy(S,7,3)+'-'+Copy(S,10,2)
+  else
+    Result := S;
+end;
+
+function DnfCep(const S: string): string;
+begin
+  if Length(S) = 8 then Result := Copy(S,1,5)+'-'+Copy(S,6,3) else Result := S;
+end;
+
+function DnfFone(const S: string): string;
+begin
+  if Length(S) = 10 then
+    Result := '('+Copy(S,1,2)+') '+Copy(S,3,4)+'-'+Copy(S,7,4)
+  else if Length(S) = 11 then
+    Result := '('+Copy(S,1,2)+') '+Copy(S,3,5)+'-'+Copy(S,8,4)
+  else
+    Result := S;
+end;
+
+function DnfIE(const S: string): string;         // IE de PE com 9 digitos: 9999999-99
+begin
+  if Length(S) = 9 then Result := Copy(S,1,7)+'-'+Copy(S,8,2) else Result := S;
+end;
+
+function DnfPad(const S: string; N: Integer): string;
+begin
+  Result := S;
+  while Length(Result) < N do Result := '0' + Result;
+end;
+
+function DnfNumNF(const S: string): string;     // 000.000.001
+var
+  t: string;
+begin
+  t := DnfPad(S, 9);
+  Result := Copy(t,1,3)+'.'+Copy(t,4,3)+'.'+Copy(t,7,3);
+end;
+
+function DnfChaveFmt(const S: string): string;
+var
+  i: Integer;
+begin
+  Result := '';
+  for i := 0 to (Length(S) - 1) div 4 do
+    begin
+      if Result <> '' then Result := Result + ' ';
+      Result := Result + Copy(S, i * 4 + 1, 4);
+    end;
+end;
+
+function DnfCrt(const S: string): string;
+begin
+  if S = '1' then Result := '1 - SIMPLES NACIONAL'
+  else if S = '2' then Result := '2 - SIMPLES NACIONAL - EXCESSO DE SUBLIMITE'
+  else if S = '3' then Result := '3 - REGIME NORMAL'
+  else if S = '4' then Result := '4 - MEI'
+  else Result := S;
+end;
+
+function DnfFrete(const S: string): string;
+begin
+  if S = '0' then Result := '0 - Remetente (CIF)'
+  else if S = '1' then Result := '1 - Destinatário (FOB)'
+  else if S = '2' then Result := '2 - Terceiros'
+  else if S = '3' then Result := '3 - Próprio Remetente'
+  else if S = '4' then Result := '4 - Próprio Destinatário'
+  else if S = '9' then Result := '9 - Sem Frete'
+  else Result := S;
+end;
+
+{ ---------------- acesso ao XML ---------------- }
+
+// converte 'a/b/c' em XPath ignorando namespace; '*' = qualquer elemento
+function DnfLnPath(const P: string; Desc: Boolean): string;
+var
+  i: Integer;
+  parte, s: string;
+begin
+  Result := '';
+  parte := '';
+  s := P + '/';
+  for i := 1 to Length(s) do
+    begin
+      if s[i] = '/' then
+        begin
+          if parte <> '' then
+            begin
+              if Result <> '' then Result := Result + '/';
+              if parte = '*' then
+                Result := Result + '*'
+              else
+                Result := Result + '*[local-name()=' + QuotedStr(parte) + ']';
+              parte := '';
+            end;
+        end
+      else
+        parte := parte + s[i];
+    end;
+  if Desc then Result := './/' + Result;
+end;
+
+function DnfNoNode: TXN;
+begin
+  Result := Unassigned;
+end;
+
+function DnfIsNode(const N: TXN): Boolean;
+begin
+  Result := False;
+  if VarType(N) = varDispatch then
+    Result := (IDispatch(N) <> nil);
+end;
+
+function DnfXN(Node: TXN; const P: string; Desc: Boolean): TXN;
+begin
+  Result := Unassigned;
+  if DnfIsNode(Node) then
+    Result := Node.selectSingleNode(DnfLnPath(P, Desc));
+end;
+
+function DnfXT(Node: TXN; const P: string; Desc: Boolean): string;
+var
+  n: TXN;
+begin
+  Result := '';
+  n := DnfXN(Node, P, Desc);
+  if DnfIsNode(n) then Result := Trim(VarToStr(n.text));
+end;
+
+function DnfXList(Node: TXN; const P: string; Desc: Boolean): TXNList;
+begin
+  Result := Unassigned;
+  if DnfIsNode(Node) then
+    Result := Node.selectNodes(DnfLnPath(P, Desc));
+end;
+
+function DnfXCount(const L: TXNList): Integer;
+begin
+  Result := 0;
+  if DnfIsNode(L) then Result := L.length;
+end;
+
+function DnfXItem(const L: TXNList; I: Integer): TXN;
+begin
+  Result := L.item(I);
+end;
+
+function DnfXAttr(Node: TXN; const Nome: string): string;
+begin
+  Result := '';
+  if DnfIsNode(Node) then Result := VarToStr(Node.getAttribute(Nome));
+end;
+
+function DnfLoad(const Arq: string; var Doc: TXN): Boolean;
+var
+  D: OleVariant;
+  SL: TStringList;
+  ok: Boolean;
+begin
+  Result := False;
+  try
+    try
+      D := CreateOleObject('MSXML2.DOMDocument.6.0');
+    except
+      D := CreateOleObject('MSXML2.DOMDocument.3.0');
+    end;
+    D.async := False;
+    ok := D.load(Arq);
+    if not ok then
+      begin
+        // arquivo gravado em ANSI com declaracao UTF-8: carrega como texto
+        SL := TStringList.Create;
+        try
+          SL.LoadFromFile(Arq);
+          ok := D.loadXML(SL.Text);
+        finally
+          SL.Free;
+        end;
+      end;
+    if ok then
+      begin
+        Doc := D;
+        Result := True;
+      end;
+  except
+    Result := False;
+  end;
+end;
+
+
+function DnfCarregaXml(var C: TDnfCtx): Boolean;
+begin
+  Result := False;
+  C.Xml := DnfNoNode;
+  C.InfNFe := DnfNoNode;
+  C.Dets := DnfXList(DnfNoNode, 'det', False);
+  C.NDet := 0;
+  SetLength(C.Marca, 0);
+  if not FileExists(C.Arq) then Exit;
+  if not DnfLoad(C.Arq, C.Xml) then Exit;
+  C.InfNFe := DnfXN(C.Xml, 'infNFe', True);
+  if not DnfIsNode(C.InfNFe) then Exit;
+  C.Dets := DnfXList(C.InfNFe, 'det', False);
+  C.NDet := DnfXCount(C.Dets);
+  SetLength(C.Marca, C.NDet);
+  Result := True;
+end;
+
+{ ---------------- primitivas de desenho ---------------- }
+
+procedure DnfFnt(R: TBaseReport; Tam: Integer; Neg: Boolean);
+begin
+  gSize := Tam;
+  R.SetFont('Arial', Tam);
+  R.Bold := Neg;
+end;
+
+function DnfAsc: Double;
+begin
+  Result := gSize * 0.0353 * 0.8;      // ascendente aproximada (cm)
+end;
+
+// Y = topo do texto
+procedure DnfTxt(R: TBaseReport; X, Y: Double; const S: string);
+begin
+  if gDry or (S = '') then Exit;
+  if kPrintXYBaseline then
+    R.PrintXY(X, Y + DnfAsc, S)
+  else
+    R.PrintXY(X, Y, S);
+end;
+
+procedure DnfTxtD(R: TBaseReport; X2, Y: Double; const S: string);
+begin
+  if S = '' then Exit;
+  DnfTxt(R, X2 - R.TextWidth(S), Y, S);
+end;
+
+procedure DnfTxtC(R: TBaseReport; Xc, Y: Double; const S: string);
+begin
+  if S = '' then Exit;
+  DnfTxt(R, Xc - R.TextWidth(S) / 2, Y, S);
+end;
+
+// texto na vertical (de baixo para cima); X = borda esquerda, Y = ponto inicial
+procedure DnfTxtV(R: TBaseReport; X, Y: Double; const S: string);
+begin
+  if gDry or (S = '') then Exit;
+  R.FontRotation := 90;
+  if kPrintXYBaseline then
+    R.PrintXY(X + DnfAsc, Y, S)
+  else
+    R.PrintXY(X, Y, S);
+  R.FontRotation := 0;
+end;
+
+function DnfCorta(R: TBaseReport; S: string; Larg: Double): string;
+begin
+  while (S <> '') and (R.TextWidth(S) > Larg) do
+    Delete(S, Length(S), 1);
+  Result := S;
+end;
+
+procedure DnfPen(R: TBaseReport; Tracejado: Boolean);
+begin
+  if Tracejado then
+    R.SetPen(clBlack, psDash, 1, pmCopy)
+  else
+    R.SetPen(clBlack, psSolid, 1, pmCopy);
+end;
+
+procedure DnfLin(R: TBaseReport; X1, Y1, X2, Y2: Double);
+begin
+  if gDry then Exit;
+  R.MoveTo(X1, Y1);
+  R.LineTo(X2, Y2);
+end;
+
+procedure DnfBox(R: TBaseReport; X1, Y1, X2, Y2: Double);
+begin
+  if gDry then Exit;
+  DnfLin(R, X1, Y1, X2, Y1);
+  DnfLin(R, X2, Y1, X2, Y2);
+  DnfLin(R, X2, Y2, X1, Y2);
+  DnfLin(R, X1, Y2, X1, Y1);
+end;
+
+// quebra o texto em linhas que cabem em Larg (fonte atual), ate MaxL linhas
+procedure DnfQuebra(R: TBaseReport; const S: string; Larg: Double; MaxL: Integer; L: TStringList);
+var
+  Resto, Lin, Pal, Cand: string;
+  p, n: Integer;
+begin
+  n := 0;
+  Resto := Trim(S);
+  while (Resto <> '') and (n < MaxL) do
+    begin
+      Lin := '';
+      repeat
+        p := Pos(' ', Resto);
+        if p = 0 then
+          begin
+            Pal := Resto;
+            Resto := '';
+          end
+        else
+          begin
+            Pal := Copy(Resto, 1, p - 1);
+            Resto := TrimLeft(Copy(Resto, p + 1, Length(Resto)));
+          end;
+        if Lin = '' then Cand := Pal else Cand := Lin + ' ' + Pal;
+        if (Lin <> '') and (R.TextWidth(Cand) > Larg) then
+          begin
+            Resto := Pal + ' ' + Resto;     // devolve a palavra para a proxima linha
+            Break;
+          end;
+        Lin := Cand;
+        if R.TextWidth(Lin) > Larg then
+          Lin := DnfCorta(R, Lin, Larg);    // palavra maior que a coluna
+      until Resto = '';
+      if Lin <> '' then
+        begin
+          L.Add(Lin);
+          Inc(n);
+        end;
+    end;
+end;
+
+// campo com rotulo (fonte 5) e valor (fonte 7 negrito)
+procedure DnfCel(R: TBaseReport; X1, Y, X2: Double; const Rot, Val: string; Dir: Boolean);
+begin
+  DnfBox(R, X1, Y, X2, Y + kRowH);
+  DnfFnt(R, 5, False);
+  DnfTxt(R, X1 + 0.08, Y + 0.03, DnfCorta(R, Rot, X2 - X1 - 0.16));
+  DnfFnt(R, 7, True);
+  if Dir then
+    DnfTxtD(R, X2 - 0.08, Y + 0.25, DnfCorta(R, Val, X2 - X1 - 0.16))
+  else
+    DnfTxt(R, X1 + 0.08, Y + 0.25, DnfCorta(R, Val, X2 - X1 - 0.16));
+end;
+
+// K-esimo campo de N campos de largura igual
+procedure DnfEq(R: TBaseReport; Y: Double; N, K: Integer; const Rot, Val: string);
+var
+  w: Double;
+begin
+  w := (kX1 - kX0) / N;
+  DnfCel(R, kX0 + K * w, Y, kX0 + (K + 1) * w, Rot, Val, True);
+end;
+
+procedure DnfTit(R: TBaseReport; Y: Double; const S: string);
+begin
+  DnfBox(R, kX0, Y, kX1, Y + kTitH);
+  DnfFnt(R, 6, True);
+  DnfTxt(R, kX0 + 0.08, Y + 0.05, S);
+end;
+
+// rotulo a esquerda e valor a direita dentro de [Xl, Xr]
+procedure DnfLV(R: TBaseReport; Xl, Xr, Y: Double; const Rot, Val: string);
+begin
+  DnfTxt(R, Xl + 0.07, Y, Rot);
+  DnfTxtD(R, Xr - 0.07, Y, Val);
+end;
+
+procedure DnfBarcode(RV: TRvSystem; Row, Col: Double; const Valor: string; Altura: Double);
+begin
+  if gDry then Exit;
+  with TRPBarsCode128.Create(RV.BaseReport) do
+    begin
+      BarHeight := Altura;
+      BarWidth := 0.03;
+      Text := Valor;
+      PrintReadable := False;
+      PrintXY(Col, Row);
+      Free;
+    end;
+end;
+
+{ ---------------- cabecalho + blocos de totais ---------------- }
+
+// Desenha o cabecalho (todas as folhas) e, na 1a folha, os blocos de destinatario
+// a transportador. Retorna o Y onde comecam as linhas de itens.
+function DnfTopo(R: TBaseReport; RV: TRvSystem; var C: TDnfCtx; Folha, Total: Integer; Primeira: Boolean): Double;
+var
+  Emit, EndE, Ide, Prot, Dest, EndD, Cobr, Tot, ICMSTot, IBSTot, ISTot, ISSQN: TXN;
+  Transp, Transporta, Veic, Vol, Dup: TXN;
+  Dups: TXNList;
+  L: TStringList;
+  Y, xc, slotW, x0: Double;
+  s, cChave, cProt, dh: string;
+  i, nDup, nShow, nRows, rr, cc, k: Integer;
+begin
+  DnfPen(R, False);
+  Y := kYTop;
+  Emit := DnfXN(C.InfNFe, 'emit', False);
+  EndE := DnfXN(Emit, 'enderEmit', False);
+  Ide  := DnfXN(C.InfNFe, 'ide', False);
+  Prot := DnfXN(C.Xml, 'infProt', True);
+
+  cChave := DnfXT(Prot, 'chNFe', False);
+  if cChave = '' then
+    begin
+      cChave := DnfXAttr(C.InfNFe, 'Id');
+      if Copy(cChave, 1, 3) = 'NFe' then Delete(cChave, 1, 3);
+    end;
+  if cChave = '' then cChave := C.ChaveDB;
+
+  dh := DnfXT(Prot, 'dhRecbto', False);
+  cProt := DnfXT(Prot, 'nProt', False);
+  if cProt <> '' then
+    cProt := cProt + ' - ' + DnfData(dh) + ' ' + DnfHora(dh)
+  else
+    cProt := C.ProtDB;
+
+  // ---- linha 1: emitente | DANFE | chave de acesso
+  DnfBox(R, kX0, Y, 8.8, Y + 2.8);
+  DnfBox(R, 8.8, Y, 13.3, Y + 2.8);
+  DnfBox(R, 13.3, Y, kX1, Y + 2.8);
+
+  L := TStringList.Create;
+  try
+    xc := (kX0 + 8.8) / 2;
+    DnfFnt(R, 9, True);
+    DnfQuebra(R, DnfXT(Emit, 'xNome', False), 8.0, 2, L);
+    x0 := Y + 0.12;
+    for i := 0 to L.Count - 1 do
+      begin
+        DnfTxtC(R, xc, x0, L[i]);
+        x0 := x0 + 0.38;
+      end;
+    DnfFnt(R, 7, False);
+    x0 := x0 + 0.05;
+    s := DnfXT(EndE, 'xLgr', False) + ', ' + DnfXT(EndE, 'nro', False);
+    if DnfXT(EndE, 'xCpl', False) <> '' then s := s + ' ' + DnfXT(EndE, 'xCpl', False);
+    DnfTxtC(R, xc, x0, DnfCorta(R, s, 8.0));
+    x0 := x0 + 0.3;
+    DnfTxtC(R, xc, x0, DnfCorta(R, DnfXT(EndE, 'xBairro', False), 8.0));
+    x0 := x0 + 0.3;
+    DnfTxtC(R, xc, x0, DnfCorta(R, DnfXT(EndE, 'xMun', False) + '/' + DnfXT(EndE, 'UF', False) +
+                                   ' - CEP ' + DnfCep(DnfXT(EndE, 'CEP', False)), 8.0));
+    x0 := x0 + 0.3;
+    DnfTxtC(R, xc, x0, DnfCorta(R, 'Fone: ' + DnfFone(DnfXT(EndE, 'fone', False)), 8.0));
+    x0 := x0 + 0.3;
+    DnfTxtC(R, xc, x0, DnfCorta(R, kEmailEmit, 8.0));
+  finally
+    L.Free;
+  end;
+
+  // bloco DANFE
+  xc := (8.8 + 13.3) / 2;
+  DnfFnt(R, 11, True);
+  DnfTxtC(R, xc, Y + 0.1, 'DANFE');
+  DnfFnt(R, 5, False);
+  DnfTxtC(R, xc, Y + 0.58, 'DOCUMENTO AUXILIAR DA');
+  DnfTxtC(R, xc, Y + 0.76, 'NOTA FISCAL ELETRÔNICA');
+  DnfBox(R, xc - 0.3, Y + 1.0, xc + 0.3, Y + 1.5);
+  DnfFnt(R, 10, True);
+  DnfTxtC(R, xc, Y + 1.05, DnfXT(Ide, 'tpNF', False));
+  DnfFnt(R, 6, False);
+  DnfTxtC(R, xc, Y + 1.62, '0 - ENTRADA   1 - SAÍDA');
+  DnfFnt(R, 7, True);
+  DnfTxtC(R, xc, Y + 1.95, 'Nº ' + DnfNumNF(DnfXT(Ide, 'nNF', False)));
+  DnfTxtC(R, xc, Y + 2.3, 'SÉRIE ' + DnfPad(DnfXT(Ide, 'serie', False), 3) +
+                          '   FOLHA ' + IntToStr(Folha) + '/' + IntToStr(Total));
+
+  // bloco chave de acesso
+  xc := (13.3 + kX1) / 2;
+  DnfLin(R, 13.3, Y + 1.45, kX1, Y + 1.45);
+  DnfLin(R, 13.3, Y + 2.3, kX1, Y + 2.3);
+  DnfBarcode(RV, Y + 0.25, xc - 4.3, cChave, 1.0);
+  DnfFnt(R, 5, False);
+  DnfTxt(R, 13.38, Y + 1.5, 'CHAVE DE ACESSO');
+  DnfFnt(R, 8, True);
+  DnfTxtC(R, xc, Y + 1.82, DnfChaveFmt(cChave));
+  DnfFnt(R, 5, False);
+  DnfTxtC(R, xc, Y + 2.45, 'Consulta de autenticidade no portal nacional da NF-e www.nfe.fazenda.gov.br/portal ou no site da SEFAZ Autorizadora');
+  Y := Y + 2.8;
+
+  // ---- natureza / protocolo
+  DnfCel(R, kX0, Y, 13.3, 'NATUREZA DA OPERAÇÃO', DnfXT(Ide, 'natOp', False), False);
+  DnfCel(R, 13.3, Y, kX1, 'PROTOCOLO DE AUTORIZAÇÃO DE USO', cProt, True);
+  Y := Y + kRowH;
+  // ---- IE / IE ST / CNPJ
+  DnfCel(R, kX0, Y, 8.8, 'INSCRIÇÃO ESTADUAL', DnfIE(DnfXT(Emit, 'IE', False)), False);
+  DnfCel(R, 8.8, Y, 17.5, 'INSCRIÇÃO ESTADUAL DO SUBST. TRIBUTÁRIO', DnfXT(Emit, 'IEST', False), False);
+  DnfCel(R, 17.5, Y, kX1, 'CNPJ / CPF', DnfDoc(DnfXT(Emit, 'CNPJ', False)), True);
+  Y := Y + kRowH;
+  // ---- CRT (NT 2026.010 item 4.2) / tipo de regime de apuracao IBS-CBS (reservado)
+  DnfCel(R, kX0, Y, 13.3, 'CÓDIGO DO REGIME TRIBUTÁRIO', DnfCrt(DnfXT(Emit, 'CRT', False)), False);
+  DnfCel(R, 13.3, Y, kX1, 'TIPO DE REGIME DE APURAÇÃO DO IBS E DA CBS', '', False);
+  Y := Y + kRowH;
+
+  if Primeira then
+    begin
+      // ---- destinatario / remetente
+      Dest := DnfXN(C.InfNFe, 'dest', False);
+      EndD := DnfXN(Dest, 'enderDest', False);
+      DnfTit(R, Y, 'DESTINATÁRIO / REMETENTE');
+      Y := Y + kTitH;
+      s := DnfXT(Dest, 'CNPJ', False);
+      if s = '' then s := DnfXT(Dest, 'CPF', False);
+      if s = '' then s := DnfXT(Dest, 'idEstrangeiro', False);
+      dh := DnfXT(Ide, 'dhEmi', False);
+      if dh = '' then dh := DnfXT(Ide, 'dEmi', False);
+      DnfCel(R, kX0, Y, 17.0, 'NOME / RAZÃO SOCIAL', DnfXT(Dest, 'xNome', False), False);
+      DnfCel(R, 17.0, Y, 22.2, 'CNPJ / CPF', DnfDoc(s), True);
+      DnfCel(R, 22.2, Y, kX1, 'DATA DA EMISSÃO', DnfData(dh), True);
+      Y := Y + kRowH;
+      s := DnfXT(EndD, 'xLgr', False) + ', ' + DnfXT(EndD, 'nro', False);
+      if DnfXT(EndD, 'xCpl', False) <> '' then s := s + ' ' + DnfXT(EndD, 'xCpl', False);
+      dh := DnfXT(Ide, 'dhSaiEnt', False);
+      if dh = '' then dh := DnfXT(Ide, 'dSaiEnt', False);
+      DnfCel(R, kX0, Y, 14.6, 'ENDEREÇO', s, False);
+      DnfCel(R, 14.6, Y, 19.6, 'BAIRRO / DISTRITO', DnfXT(EndD, 'xBairro', False), False);
+      DnfCel(R, 19.6, Y, 22.2, 'CEP', DnfCep(DnfXT(EndD, 'CEP', False)), True);
+      DnfCel(R, 22.2, Y, kX1, 'DATA DA ENTRADA / SAÍDA', DnfData(dh), True);
+      Y := Y + kRowH;
+      DnfCel(R, kX0, Y, 10.0, 'MUNICÍPIO', DnfXT(EndD, 'xMun', False), False);
+      DnfCel(R, 10.0, Y, 15.0, 'FONE / FAX', DnfFone(DnfXT(EndD, 'fone', False)), False);
+      DnfCel(R, 15.0, Y, 16.6, 'UF', DnfXT(EndD, 'UF', False), False);
+      DnfCel(R, 16.6, Y, 22.2, 'INSCRIÇÃO ESTADUAL', DnfXT(Dest, 'IE', False), False);
+      DnfCel(R, 22.2, Y, kX1, 'HORA DA SAÍDA', DnfHora(dh), True);
+      Y := Y + kRowH;
+
+      // ---- fatura / duplicatas (facultativo)
+      Cobr := DnfXN(C.InfNFe, 'cobr', False);
+      Dups := DnfXList(Cobr, 'dup', False);
+      nDup := DnfXCount(Dups);
+      if nDup > 0 then
+        begin
+          nShow := nDup;
+          if nShow > 12 then nShow := 12;
+          nRows := (nShow + 2) div 3;
+          DnfTit(R, Y, 'FATURA / DUPLICATAS');
+          Y := Y + kTitH;
+          slotW := (kX1 - kX0) / 3;
+          for rr := 0 to nRows - 1 do
+            begin
+              for cc := 0 to 2 do
+                begin
+                  k := rr * 3 + cc;
+                  x0 := kX0 + cc * slotW;
+                  if k < nShow then
+                    begin
+                      Dup := DnfXItem(Dups, k);
+                      DnfCel(R, x0, Y, x0 + 3.2, 'FATURA/DUPLICATA', DnfXT(Dup, 'nDup', False), False);
+                      DnfCel(R, x0 + 3.2, Y, x0 + 5.9, 'VENCIMENTO', DnfData(DnfXT(Dup, 'dVenc', False)), True);
+                      DnfCel(R, x0 + 5.9, Y, x0 + slotW, 'VALOR', DnfFmt(DnfXT(Dup, 'vDup', False), 2, True), True);
+                    end
+                  else
+                    begin
+                      DnfCel(R, x0, Y, x0 + 3.2, 'FATURA/DUPLICATA', '', False);
+                      DnfCel(R, x0 + 3.2, Y, x0 + 5.9, 'VENCIMENTO', '', True);
+                      DnfCel(R, x0 + 5.9, Y, x0 + slotW, 'VALOR', '', True);
+                    end;
+                end;
+              Y := Y + kRowH;
+            end;
+        end;
+
+      // ---- total dos produtos e total da nota
+      Tot := DnfXN(C.InfNFe, 'total', False);
+      ICMSTot := DnfXN(Tot, 'ICMSTot', False);
+      DnfTit(R, Y, 'TOTAL DOS PRODUTOS E TOTAL DA NOTA');
+      Y := Y + kTitH;
+      DnfEq(R, Y, 6, 0, 'VALOR TOTAL DOS PRODUTOS', DnfFmt(DnfXT(ICMSTot, 'vProd', False), 2, True));
+      DnfEq(R, Y, 6, 1, 'VALOR DO FRETE', DnfFmt(DnfXT(ICMSTot, 'vFrete', False), 2, True));
+      DnfEq(R, Y, 6, 2, 'VALOR DO SEGURO', DnfFmt(DnfXT(ICMSTot, 'vSeg', False), 2, True));
+      DnfEq(R, Y, 6, 3, 'DESCONTO', DnfFmt(DnfXT(ICMSTot, 'vDesc', False), 2, True));
+      DnfEq(R, Y, 6, 4, 'OUTRAS DESPESAS ACESSÓRIAS', DnfFmt(DnfXT(ICMSTot, 'vOutro', False), 2, True));
+      DnfEq(R, Y, 6, 5, 'VALOR TOTAL DA NOTA', DnfFmt(DnfXT(ICMSTot, 'vNF', False), 2, True));
+      Y := Y + kRowH;
+
+      // ---- total do ICMS / IPI
+      DnfTit(R, Y, 'TOTAL DO ICMS / IPI');
+      Y := Y + kTitH;
+      DnfEq(R, Y, 5, 0, 'BASE DE CÁLCULO DO ICMS', DnfFmt(DnfXT(ICMSTot, 'vBC', False), 2, True));
+      DnfEq(R, Y, 5, 1, 'VALOR DO ICMS', DnfFmt(DnfXT(ICMSTot, 'vICMS', False), 2, True));
+      DnfEq(R, Y, 5, 2, 'BASE DE CÁLCULO DO ICMS ST', DnfFmt(DnfXT(ICMSTot, 'vBCST', False), 2, True));
+      DnfEq(R, Y, 5, 3, 'VALOR DO ICMS ST', DnfFmt(DnfXT(ICMSTot, 'vST', False), 2, True));
+      DnfEq(R, Y, 5, 4, 'VALOR DO IPI', DnfFmt(DnfXT(ICMSTot, 'vIPI', False), 2, True));
+      Y := Y + kRowH;
+      // facultativos: FCP / DIFAL (so se houver valor)
+      if (DnfNum(DnfXT(ICMSTot, 'vFCP', False)) <> 0) or (DnfNum(DnfXT(ICMSTot, 'vFCPST', False)) <> 0) or
+         (DnfNum(DnfXT(ICMSTot, 'vICMSUFDest', False)) <> 0) or (DnfNum(DnfXT(ICMSTot, 'vFCPUFDest', False)) <> 0) then
+        begin
+          DnfEq(R, Y, 4, 0, 'VALOR DO FCP', DnfFmt(DnfXT(ICMSTot, 'vFCP', False), 2, True));
+          DnfEq(R, Y, 4, 1, 'VALOR DO FCP RETIDO POR ST', DnfFmt(DnfXT(ICMSTot, 'vFCPST', False), 2, True));
+          DnfEq(R, Y, 4, 2, 'VALOR DO DIFAL NA UF DE DESTINO', DnfFmt(DnfXT(ICMSTot, 'vICMSUFDest', False), 2, True));
+          DnfEq(R, Y, 4, 3, 'VALOR DO FCP NA UF DE DESTINO', DnfFmt(DnfXT(ICMSTot, 'vFCPUFDest', False), 2, True));
+          Y := Y + kRowH;
+        end;
+      // facultativos: ICMS monofasico
+      if (DnfNum(DnfXT(ICMSTot, 'qBCMono', False)) <> 0) or (DnfNum(DnfXT(ICMSTot, 'vICMSMono', False)) <> 0) or
+         (DnfNum(DnfXT(ICMSTot, 'qBCMonoReten', False)) <> 0) or (DnfNum(DnfXT(ICMSTot, 'vICMSMonoReten', False)) <> 0) then
+        begin
+          DnfEq(R, Y, 4, 0, 'BC DO ICMS MONOFÁSICO', DnfFmtV(DnfXT(ICMSTot, 'qBCMono', False), 2, 4));
+          DnfEq(R, Y, 4, 1, 'VALOR DO ICMS MONOFÁSICO', DnfFmt(DnfXT(ICMSTot, 'vICMSMono', False), 2, True));
+          DnfEq(R, Y, 4, 2, 'BC DO ICMS MONOFÁSICO POR RETENÇÃO', DnfFmtV(DnfXT(ICMSTot, 'qBCMonoReten', False), 2, 4));
+          DnfEq(R, Y, 4, 3, 'VALOR DO ICMS MONOFÁSICO POR RETENÇÃO', DnfFmt(DnfXT(ICMSTot, 'vICMSMonoReten', False), 2, True));
+          Y := Y + kRowH;
+        end;
+
+      // ---- total do IBS / CBS / IS (NT 2026.010 item 4.1)
+      IBSTot := DnfXN(Tot, 'IBSCBSTot', False);
+      ISTot  := DnfXN(Tot, 'ISTot', False);
+      DnfTit(R, Y, 'TOTAL DO IBS / CBS / IS');
+      Y := Y + kTitH;
+      DnfEq(R, Y, 4, 0, 'VALOR DA CBS', DnfFmt(DnfXT(IBSTot, 'vCBS', True), 2, True));
+      DnfEq(R, Y, 4, 1, 'VALOR DO IBS UF', DnfFmt(DnfXT(IBSTot, 'vIBSUF', True), 2, True));
+      DnfEq(R, Y, 4, 2, 'VALOR DO IBS MUNICÍPIO', DnfFmt(DnfXT(IBSTot, 'vIBSMun', True), 2, True));
+      DnfEq(R, Y, 4, 3, 'VALOR DO IMPOSTO SELETIVO', DnfFmt(DnfXT(ISTot, 'vIS', True), 2, True));
+      Y := Y + kRowH;
+      if (DnfXT(IBSTot, 'vIBSMono', True) <> '') or (DnfXT(IBSTot, 'vCBSMono', True) <> '') or
+         (DnfXT(IBSTot, 'vIBSMonoReten', True) <> '') or (DnfXT(IBSTot, 'vCBSMonoReten', True) <> '') then
+        begin
+          DnfEq(R, Y, 4, 0, 'VALOR DO IBS MONOFÁSICO', DnfFmt(DnfXT(IBSTot, 'vIBSMono', True), 2, True));
+          DnfEq(R, Y, 4, 1, 'VALOR DA CBS MONOFÁSICA', DnfFmt(DnfXT(IBSTot, 'vCBSMono', True), 2, True));
+          DnfEq(R, Y, 4, 2, 'VALOR DO IBS MONOFÁSICO POR RETENÇÃO', DnfFmt(DnfXT(IBSTot, 'vIBSMonoReten', True), 2, True));
+          DnfEq(R, Y, 4, 3, 'VALOR DA CBS MONOFÁSICA POR RETENÇÃO', DnfFmt(DnfXT(IBSTot, 'vCBSMonoReten', True), 2, True));
+          Y := Y + kRowH;
+        end;
+
+      // ---- calculo do ISSQN (facultativo)
+      ISSQN := DnfXN(Tot, 'ISSQNtot', False);
+      if DnfIsNode(ISSQN) then
+        begin
+          DnfTit(R, Y, 'CÁLCULO DO ISSQN');
+          Y := Y + kTitH;
+          DnfEq(R, Y, 4, 0, 'INSCRIÇÃO MUNICIPAL', DnfXT(Emit, 'IM', False));
+          DnfEq(R, Y, 4, 1, 'VALOR TOTAL DOS SERVIÇOS', DnfFmt(DnfXT(ISSQN, 'vServ', False), 2, True));
+          DnfEq(R, Y, 4, 2, 'BASE DE CÁLCULO DO ISSQN', DnfFmt(DnfXT(ISSQN, 'vBC', False), 2, True));
+          DnfEq(R, Y, 4, 3, 'VALOR DO ISSQN', DnfFmt(DnfXT(ISSQN, 'vISS', False), 2, True));
+          Y := Y + kRowH;
+        end;
+
+      // ---- transportador / volumes
+      Transp := DnfXN(C.InfNFe, 'transp', False);
+      Transporta := DnfXN(Transp, 'transporta', False);
+      Veic := DnfXN(Transp, 'veicTransp', False);
+      Vol := DnfXN(Transp, 'vol', False);
+      DnfTit(R, Y, 'TRANSPORTADOR / VOLUMES TRANSPORTADOS');
+      Y := Y + kTitH;
+      s := DnfXT(Transporta, 'CNPJ', False);
+      if s = '' then s := DnfXT(Transporta, 'CPF', False);
+      DnfCel(R, kX0, Y, 9.6, 'RAZÃO SOCIAL', DnfXT(Transporta, 'xNome', False), False);
+      DnfCel(R, 9.6, Y, 14.0, 'FRETE POR CONTA', DnfFrete(DnfXT(Transp, 'modFrete', False)), False);
+      DnfCel(R, 14.0, Y, 17.5, 'CÓDIGO ANTT', DnfXT(Veic, 'RNTC', False), False);
+      DnfCel(R, 17.5, Y, 20.5, 'PLACA DO VEÍCULO', DnfXT(Veic, 'placa', False), False);
+      DnfCel(R, 20.5, Y, 22.0, 'UF', DnfXT(Veic, 'UF', False), False);
+      DnfCel(R, 22.0, Y, kX1, 'CNPJ / CPF', DnfDoc(s), True);
+      Y := Y + kRowH;
+      if DnfIsNode(Transporta) or DnfIsNode(Veic) or DnfIsNode(Vol) then
+        begin
+          DnfCel(R, kX0, Y, 10.5, 'ENDEREÇO', DnfXT(Transporta, 'xEnder', False), False);
+          DnfCel(R, 10.5, Y, 17.5, 'MUNICÍPIO', DnfXT(Transporta, 'xMun', False), False);
+          DnfCel(R, 17.5, Y, 19.2, 'UF', DnfXT(Transporta, 'UF', False), False);
+          DnfCel(R, 19.2, Y, kX1, 'INSCRIÇÃO ESTADUAL', DnfXT(Transporta, 'IE', False), False);
+          Y := Y + kRowH;
+          s := DnfXT(Vol, 'pesoB', False);
+          if s <> '' then s := DnfFmtV(s, 3, 3) + ' kg';
+          cProt := DnfXT(Vol, 'pesoL', False);
+          if cProt <> '' then cProt := DnfFmtV(cProt, 3, 3) + ' kg';
+          DnfCel(R, kX0, Y, 4.6, 'QUANTIDADE', DnfXT(Vol, 'qVol', False), False);
+          DnfCel(R, 4.6, Y, 9.6, 'ESPÉCIE', DnfXT(Vol, 'esp', False), False);
+          DnfCel(R, 9.6, Y, 14.0, 'MARCA', DnfXT(Vol, 'marca', False), False);
+          DnfCel(R, 14.0, Y, 18.0, 'NUMERAÇÃO', DnfXT(Vol, 'nVol', False), False);
+          DnfCel(R, 18.0, Y, 22.4, 'PESO BRUTO', s, True);
+          DnfCel(R, 22.4, Y, kX1, 'PESO LÍQUIDO', cProt, True);
+          Y := Y + kRowH;
+        end;
+    end;
+
+  // ---- titulo e cabecalho da tabela de itens
+  DnfTit(R, Y, 'DADOS DOS PRODUTOS / SERVIÇOS');
+  Y := Y + kTitH;
+  DnfBox(R, kCols[1], Y, kCols[9], Y + 0.4);
+  for i := 2 to 8 do DnfLin(R, kCols[i], Y, kCols[i], Y + 0.4);
+  DnfFnt(R, 5, True);
+  DnfTxtC(R, (kCols[1] + kCols[2]) / 2, Y + 0.12, 'DESCRIÇÃO DO PRODUTO / SERVIÇO');
+  DnfTxtC(R, (kCols[2] + kCols[3]) / 2, Y + 0.12, 'CST / CFOP');
+  DnfTxtC(R, (kCols[3] + kCols[4]) / 2, Y + 0.12, 'QTD / UN');
+  DnfTxtC(R, (kCols[4] + kCols[5]) / 2, Y + 0.12, 'VLR UNIT');
+  DnfTxtC(R, (kCols[5] + kCols[6]) / 2, Y + 0.12, 'VLR TOTAL');
+  DnfTxtC(R, (kCols[6] + kCols[7]) / 2, Y + 0.12, 'BASES DE CÁLCULO');
+  DnfTxtC(R, (kCols[7] + kCols[8]) / 2, Y + 0.12, 'ALÍQUOTAS');
+  DnfTxtC(R, (kCols[8] + kCols[9]) / 2, Y + 0.12, 'VALOR DOS TRIBUTOS');
+  Y := Y + 0.4;
+  Result := Y;
+end;
+
+{ ---------------- linha de item ---------------- }
+
+// Imprime o n-esimo <det> do XML (I = 0..NDet-1) em Y e devolve a altura da linha.
+// Com gDry = True apenas mede.
+function DnfItem(R: TBaseReport; var C: TDnfCtx; I: Integer; Y: Double): Double;
+var
+  Det, ICMS, IBS, NUF, NMun, NCBS, IPI, ImpIS, Rast: TXN;
+  Rastros: TXNList;
+  L1, L2: TStringList;
+  s, cst, bIcms, bIbs, bIs, bIpi, pIcms, pCbs, pUf, pMun, pIpi, pIs: string;
+  vIcms, vCbs, vUf, vMun, vIpi, vIs: string;
+  k, nR: Integer;
+  h, hDesc, yy, xm: Double;
+begin
+  Det := DnfXItem(C.Dets, I);
+  L1 := TStringList.Create;
+  L2 := TStringList.Create;
+  try
+    // ---- descricao (codigo - descricao), rastro, inf. adicional, NCM / cClassTrib
+    DnfFnt(R, 6, True);
+    s := DnfXT(Det, 'prod/cProd', False) + ' - ' + DnfXT(Det, 'prod/xProd', False);
+    if (I <= High(C.Marca)) and (C.Marca[I] <> '') then s := s + ' ' + C.Marca[I];
+    DnfQuebra(R, s, kCols[2] - kCols[1] - 0.16, 2, L1);
+
+    DnfFnt(R, 5, False);
+    Rastros := DnfXList(Det, 'prod/rastro', False);
+    nR := DnfXCount(Rastros);
+    for k := 0 to nR - 1 do
+      begin
+        if k >= 2 then Break;
+        Rast := DnfXItem(Rastros, k);
+        s := 'Lote: ' + DnfXT(Rast, 'nLote', False);
+        if DnfXT(Rast, 'dVal', False) <> '' then s := s + '  Val: ' + DnfData(DnfXT(Rast, 'dVal', False));
+        if DnfXT(Rast, 'qLote', False) <> '' then s := s + '  Qtd: ' + DnfFmtV(DnfXT(Rast, 'qLote', False), 0, 3);
+        L2.Add(s);
+      end;
+    s := DnfXT(Det, 'infAdProd', False);
+    if s <> '' then DnfQuebra(R, '[' + s + ']', kCols[2] - kCols[1] - 0.16, 2, L2);
+    IBS := DnfXN(Det, 'imposto/IBSCBS', False);
+    s := '[NCM ' + DnfXT(Det, 'prod/NCM', False) + ']';
+    if DnfXT(IBS, 'cClassTrib', False) <> '' then
+      s := s + ' [cClassTrib ' + DnfXT(IBS, 'cClassTrib', False) + ']';
+    L2.Add(s);
+
+    hDesc := L1.Count * 0.27 + L2.Count * 0.21 + 0.14;
+    h := 4 * 0.23 + 0.12;                  // 4 linhas da coluna de bases
+    if hDesc > h then h := hDesc;
+    Result := h;
+    if gDry then Exit;
+
+    // ---- bordas da linha
+    DnfLin(R, kCols[1], Y + h, kCols[9], Y + h);
+    for k := 1 to 9 do DnfLin(R, kCols[k], Y, kCols[k], Y + h);
+
+    // ---- descricao
+    DnfFnt(R, 6, True);
+    yy := Y + 0.05;
+    for k := 0 to L1.Count - 1 do
+      begin
+        DnfTxt(R, kCols[1] + 0.08, yy, L1[k]);
+        yy := yy + 0.27;
+      end;
+    DnfFnt(R, 5, False);
+    for k := 0 to L2.Count - 1 do
+      begin
+        DnfTxt(R, kCols[1] + 0.08, yy, L2[k]);
+        yy := yy + 0.21;
+      end;
+
+    // ---- dados do item
+    ICMS := DnfXN(Det, 'imposto/ICMS/*', False);
+    cst := DnfXT(ICMS, 'CST', False);
+    if cst = '' then cst := DnfXT(ICMS, 'CSOSN', False);
+    cst := DnfXT(ICMS, 'orig', False) + cst;
+    bIcms := DnfXT(ICMS, 'vBC', False);
+    pIcms := DnfXT(ICMS, 'pICMS', False);
+    vIcms := DnfXT(ICMS, 'vICMS', False);
+
+    IPI := DnfXN(Det, 'imposto/IPI/IPITrib', False);
+    bIpi := DnfXT(IPI, 'vBC', False);
+    pIpi := DnfXT(IPI, 'pIPI', False);
+    vIpi := DnfXT(IPI, 'vIPI', False);
+
+    // IBS / CBS (grupo UB) - aliquota efetiva (pAliqEfet) quando houver reducao (gRed)
+    bIbs := DnfXT(IBS, 'vBC', True);
+    NUF  := DnfXN(IBS, 'gIBSUF', True);
+    NMun := DnfXN(IBS, 'gIBSMun', True);
+    NCBS := DnfXN(IBS, 'gCBS', True);
+    pUf := DnfXT(NUF, 'gRed/pAliqEfet', False);
+    if pUf = '' then pUf := DnfXT(NUF, 'pIBSUF', False);
+    vUf := DnfXT(NUF, 'vIBSUF', False);
+    pMun := DnfXT(NMun, 'gRed/pAliqEfet', False);
+    if pMun = '' then pMun := DnfXT(NMun, 'pIBSMun', False);
+    vMun := DnfXT(NMun, 'vIBSMun', False);
+    pCbs := DnfXT(NCBS, 'gRed/pAliqEfet', False);
+    if pCbs = '' then pCbs := DnfXT(NCBS, 'pCBS', False);
+    vCbs := DnfXT(NCBS, 'vCBS', False);
+
+    // Imposto Seletivo (UB05 / UB06 / UB11)
+    ImpIS := DnfXN(Det, 'imposto/IS', False);
+    bIs := DnfXT(ImpIS, 'vBCIS', False);
+    pIs := DnfXT(ImpIS, 'pIS', False);
+    vIs := DnfXT(ImpIS, 'vIS', False);
+
+    // CST / CFOP
+    DnfFnt(R, 6, False);
+    xm := (kCols[2] + kCols[3]) / 2;
+    DnfTxtC(R, xm, Y + 0.08, 'CST ' + cst);
+    DnfTxtC(R, xm, Y + 0.34, 'CFOP ' + DnfXT(Det, 'prod/CFOP', False));
+    // QTD / UN
+    xm := (kCols[3] + kCols[4]) / 2;
+    DnfTxtC(R, xm, Y + 0.08, DnfFmtV(DnfXT(Det, 'prod/qCom', False), 0, 4));
+    DnfFnt(R, 5, False);
+    DnfTxtC(R, xm, Y + 0.34, '[' + DnfXT(Det, 'prod/uCom', False) + ']');
+    // VLR UNIT / VLR TOTAL
+    DnfFnt(R, 6, False);
+    DnfTxtD(R, kCols[5] - 0.08, Y + 0.08, DnfFmtV(DnfXT(Det, 'prod/vUnCom', False), 2, 4));
+    DnfTxtD(R, kCols[6] - 0.08, Y + 0.08, DnfFmt(DnfXT(Det, 'prod/vProd', False), 2, True));
+
+    // BASES DE CALCULO
+    DnfFnt(R, 5, False);
+    yy := Y + 0.06;
+    DnfLV(R, kCols[6], kCols[7], yy, 'ICMS', DnfFmt(bIcms, 2, True));
+    DnfLV(R, kCols[6], kCols[7], yy + 0.23, 'IBS / CBS', DnfFmt(bIbs, 2, True));
+    DnfLV(R, kCols[6], kCols[7], yy + 0.46, 'IS', DnfFmt(bIs, 2, True));
+    DnfLV(R, kCols[6], kCols[7], yy + 0.69, 'IPI', DnfFmt(bIpi, 2, True));
+
+    // ALIQUOTAS
+    xm := (kCols[7] + kCols[8]) / 2;
+    DnfLV(R, kCols[7], xm, yy, 'ICMS', DnfPerc(pIcms));
+    DnfLV(R, xm, kCols[8], yy, 'CBS', DnfPerc(pCbs));
+    DnfLV(R, kCols[7], xm, yy + 0.23, 'IBS UF', DnfPerc(pUf));
+    DnfLV(R, xm, kCols[8], yy + 0.23, 'IPI', DnfPerc(pIpi));
+    DnfLV(R, kCols[7], xm, yy + 0.46, 'IBS MUN', DnfPerc(pMun));
+    DnfLV(R, xm, kCols[8], yy + 0.46, 'IS', DnfPerc(pIs));
+
+    // VALOR DOS TRIBUTOS
+    xm := (kCols[8] + kCols[9]) / 2;
+    DnfLV(R, kCols[8], xm, yy, 'ICMS', DnfFmt(vIcms, 2, True));
+    DnfLV(R, xm, kCols[9], yy, 'CBS', DnfFmt(vCbs, 2, True));
+    DnfLV(R, kCols[8], xm, yy + 0.23, 'IBS UF', DnfFmt(vUf, 2, True));
+    DnfLV(R, xm, kCols[9], yy + 0.23, 'IPI', DnfFmt(vIpi, 2, True));
+    DnfLV(R, kCols[8], xm, yy + 0.46, 'IBS MUN', DnfFmt(vMun, 2, True));
+    DnfLV(R, xm, kCols[9], yy + 0.46, 'IS', DnfFmt(vIs, 2, True));
+  finally
+    L1.Free;
+    L2.Free;
+  end;
+end;
+
+{ ---------------- dados adicionais / canhoto ---------------- }
+
+procedure DnfAdicionais(R: TBaseReport; var C: TDnfCtx);
+var
+  L, F: TStringList;
+  Y, yy: Double;
+  i: Integer;
+  s: string;
+begin
+  Y := kYAdic;
+  DnfTit(R, Y, 'DADOS ADICIONAIS');
+  Y := Y + kTitH;
+  DnfBox(R, kX0, Y, 18.6, kYBottom);
+  DnfBox(R, 18.6, Y, kX1, kYBottom);
+  DnfFnt(R, 5, False);
+  DnfTxt(R, kX0 + 0.08, Y + 0.03, 'INFORMAÇÕES COMPLEMENTARES');
+  DnfTxt(R, 18.68, Y + 0.03, 'RESERVADO AO FISCO');
+
+  L := TStringList.Create;
+  F := TStringList.Create;
+  try
+    DnfFnt(R, 6, False);
+    if Trim(C.MsgPrinc) <> '' then DnfQuebra(R, C.MsgPrinc, 17.7, 4, L);
+    for i := 1 to 10 do
+      if Trim(C.Matriz[i]) <> '' then DnfQuebra(R, C.Matriz[i], 17.7, 2, L);
+    if L.Count = 0 then
+      DnfQuebra(R, DnfXT(C.InfNFe, 'infAdic/infCpl', False), 17.7, 12, L);
+    yy := Y + 0.3;
+    for i := 0 to L.Count - 1 do
+      begin
+        if yy + 0.25 > kYBottom then Break;
+        DnfTxt(R, kX0 + 0.08, yy, L[i]);
+        yy := yy + 0.25;
+      end;
+
+    s := DnfXT(C.InfNFe, 'infAdic/infAdFisco', False);
+    if not DnfIsNode(DnfXN(C.Xml, 'protNFe', True)) then
+      s := 'XML SEM PROTOCOLO DE AUTORIZACAO. ' + s;
+    DnfQuebra(R, s, 8.0, 12, F);
+    yy := Y + 0.3;
+    for i := 0 to F.Count - 1 do
+      begin
+        if yy + 0.25 > kYBottom then Break;
+        DnfTxt(R, 18.68, yy, F[i]);
+        yy := yy + 0.25;
+      end;
+  finally
+    L.Free;
+    F.Free;
+  end;
+end;
+
+procedure DnfCanhoto(R: TBaseReport; var C: TDnfCtx);
+var
+  Emit, Ide: TXN;
+begin
+  Emit := DnfXN(C.InfNFe, 'emit', False);
+  Ide  := DnfXN(C.InfNFe, 'ide', False);
+  DnfPen(R, True);
+  DnfBox(R, 27.1, kYTop, 29.2, kYBottom);
+  DnfLin(R, 27.75, kYTop, 27.75, kYBottom);
+  DnfLin(R, 28.45, kYTop, 28.45, kYBottom);
+  DnfLin(R, 27.75, 13.5, 28.45, 13.5);
+  DnfLin(R, 28.45, 16.4, 29.2, 16.4);
+  DnfPen(R, False);
+
+  DnfFnt(R, 6, True);
+  DnfTxtV(R, 27.15, kYBottom - 0.3,
+          DnfCorta(R, 'RECEBEMOS DE ' + DnfXT(Emit, 'xNome', False) +
+                      ' OS PRODUTOS/SERVIÇOS CONSTANTES DA NOTA FISCAL ELETRÔNICA INDICADA AO LADO', 19.4));
+  DnfFnt(R, 5, False);
+  DnfTxtV(R, 27.8, kYBottom - 0.3, 'DATA DE RECEBIMENTO');
+  DnfTxtV(R, 27.8, 13.3, 'IDENTIFICAÇÃO E ASSINATURA DO RECEBEDOR');
+  DnfFnt(R, 7, True);
+  DnfTxtV(R, 28.48, kYBottom - 0.3, 'NF-e');
+  DnfFnt(R, 6, True);
+  DnfTxtV(R, 28.76, kYBottom - 0.3, 'Nº ' + DnfNumNF(DnfXT(Ide, 'nNF', False)));
+  DnfTxtV(R, 28.98, kYBottom - 0.3, 'SÉRIE ' + DnfPad(DnfXT(Ide, 'serie', False), 3));
+end;
+
+{ ---------------- orquestracao de uma nota ---------------- }
+
+procedure DnfAviso(R: TBaseReport; var C: TDnfCtx);
+begin
+  gDry := False;
+  DnfPen(R, False);
+  DnfFnt(R, 10, True);
+  DnfTxt(R, 1, 1, 'DANFE NÃO IMPRESSO - XML AUTORIZADO NÃO ENCONTRADO OU INVÁLIDO');
+  DnfFnt(R, 8, False);
+  DnfTxt(R, 1, 1.8, 'Nota fiscal: ' + C.NotaDB);
+  DnfTxt(R, 1, 2.4, 'Arquivo: ' + C.Arq);
+end;
+
+// XML ja carregado em C (DnfCarregaXml) e marcas dos itens preenchidas
+procedure DnfDesenha(R: TBaseReport; RV: TRvSystem; var C: TDnfCtx);
+var
+  nPag, p, i, iFim: Integer;
+  PIni: array of Integer;
+  y, h, yI1, yIn: Double;
+begin
+  // 1a passada (so mede): paginacao
+  gDry := True;
+  try
+    yI1 := DnfTopo(R, RV, C, 1, 1, True);
+    yIn := DnfTopo(R, RV, C, 2, 2, False);
+    nPag := 1;
+    SetLength(PIni, 1);
+    PIni[0] := 0;
+    y := yI1;
+    for i := 0 to C.NDet - 1 do
+      begin
+        h := DnfItem(R, C, i, 0);
+        if (y + h > kYBottom) and (i > PIni[nPag - 1]) then
+          begin
+            Inc(nPag);
+            SetLength(PIni, nPag);
+            PIni[nPag - 1] := i;
+            y := yIn;
+          end;
+        y := y + h;
+      end;
+    if y > kYAdic then      // sem espaco para "Dados adicionais": folha extra
+      begin
+        Inc(nPag);
+        SetLength(PIni, nPag);
+        PIni[nPag - 1] := C.NDet;
+      end;
+  finally
+    gDry := False;
+  end;
+
+  // 2a passada: desenha
+  for p := 1 to nPag do
+    begin
+      if p > 1 then R.NewPage;
+      y := DnfTopo(R, RV, C, p, nPag, p = 1);
+      if p < nPag then iFim := PIni[p] - 1 else iFim := C.NDet - 1;
+      for i := PIni[p - 1] to iFim do
+        y := y + DnfItem(R, C, i, y);
+      DnfLin(R, kX0, y, kX1, y);
+      if p = nPag then DnfAdicionais(R, C);
+      DnfCanhoto(R, C);
+    end;
+end;
+
+{ ---------------- ligacao com o banco de dados (mensagens / legendas) ---------------- }
+
+var
+  gLetras: string;       // letras de legenda (A..I) ja usadas na nota
+
+// XML autorizado da nota atual: pasta XML (o app move o arquivo para la apos autorizar)
+function DnfArquivoXml: string;
+var
+  cDir, cNome: string;
+begin
+  cDir := '';
+  if DirectoryExists('c:\NFCe em Dephi xe5\') then cDir := 'c:\DATANET\';
+  if DirectoryExists('f:\datanet') then cDir := 'f:\DATANET\';
+  if DirectoryExists('g:\datanet') then cDir := 'g:\DATANET\';
+  cNome := 'NF' + Copy(DM.ATCadPd1NOTAFISC.AsString, 4, 6);
+  Result := cDir + 'XML\' + cNome + '.XML';
+  if (cDir <> '') and (not FileExists(Result)) and FileExists(cDir + cNome + '.xml') then
+    Result := cDir + cNome + '.xml';
+end;
+
+// posiciona ATCadPd2 (itens da nota) no produto cProd do XML
+function DnfAchaPd2(const cProd: string): Boolean;
+var
+  cod: string;
+begin
+  Result := False;
+  DM.ATCadPd2.GoTop;
+  while not DM.ATCadPd2.Eof do
+    begin
+      cod := Trim(DM.ATCadPd2CODPRO.AsString);
+      if (DM.ATCadPd2QUANTFAT.Value > 0) and (cod <> '') and (Copy(cProd, 1, Length(cod)) = cod) then
+        begin
+          Result := True;
+          Exit;
+        end;
+      DM.ATCadPd2.Next;
+    end;
+end;
+
+// marca (A),(B).. do item e registra a legenda para "Dados adicionais"
+function DnfMensPro(const cProd: string): string;
+begin
+  Result := '';
+  if not DnfAchaPd2(cProd) then Exit;
+  DM.ATCadPro.SetOrder(1);
+  DM.ATCadPro.Seek(DM.ATCadPd2CODPRO.AsString);
+
+  if DM.ATCadProMENSPRO.AsString <> '' then
+    Result := '(' + DM.ATCadProMENSPRO.AsString + ')';
+
+  if (DM.ATCadCliDEC24891.AsString = 'S') and (DM.ATCadProDEC24891.AsString = 'S') and
+     (DM.ATCadPd2DEC24891.AsString = 'S') and (Pos('H', gLetras) = 0) then
+    begin
+      gLetras := gLetras + 'H';
+      Result := '(H)';
+      FormEnviaImprime.recebemenspro('H');
+    end
+  else if (DM.ATCadCliDEC27541.AsString = 'S') and (DM.ATCadProDEC27541.AsString = 'S') and
+          (DM.ATCadPd2DEC27541.AsString = 'S') and (Pos('I', gLetras) = 0) then
+    begin
+      gLetras := gLetras + 'I';
+      Result := '(I)';
+      FormEnviaImprime.recebemenspro('I');
+    end
+  else if (moperfisc = '1') and (DM.ATCadProMENSPRO.AsString = 'A') then
+    begin
+    end
+  else if (DM.ATCadCliICMRETIDO.AsString = 'S') and (Pos(micmretido, '245') <> 0) then
+    begin
+    end
+  else if (DM.ATCadProMENSPRO.AsString <> '') and (Pos(DM.ATCadProMENSPRO.AsString, gLetras) = 0) then
+    begin
+      gLetras := gLetras + DM.ATCadProMENSPRO.AsString;
+      Result := '(' + DM.ATCadProMENSPRO.AsString + ')';
+      FormEnviaImprime.recebemenspro(DM.ATCadProMENSPRO.AsString);
+    end;
+end;
+
+procedure DnfMarcas(var C: TDnfCtx);
+var
+  i: Integer;
+begin
+  gLetras := '';
+  for i := 0 to C.NDet - 1 do
+    C.Marca[i] := DnfMensPro(DnfXT(DnfXItem(C.Dets, i), 'prod/cProd', False));
+end;
+
 
 procedure TFormEnviaImprime.DBGrid1DrawColumnCell(Sender: TObject;
   const Rect: TRect; DataCol: Integer; Column: TColumn;
@@ -754,772 +1977,198 @@ end;
 
 procedure TFormEnviaImprime.RvSystemDANFEPrint(Sender: TObject);
 var
-  cTipo,cNatu,cCNPJ,cInsc,cDspCliente,cCep:string;
-  cLot1,aux,micmretido,moperfisc,cCampoAux:string;
-  nTotItens,nTotPagNot,TotItemPag,nPagAtuNot:Real;
-  nTotIteNot,nFator,nLinha:real;
-  nResultado:Real;
-  y,nTotBas,LtQtdeFat:integer;
-  Bitmap:TBitmap;
-  cNotaIni,cNotaFin,menspro,letras,cChave,cLinhaBas:string;
+  R: TBaseReport;
+  C: TDnfCtx;
+  cNotaIni,cNotaFin,cLinhaBas:string;
+  nTotBas,y:integer;
   nfCorrecao:Boolean;
 begin
-  with Sender as TBaseReport do
-    begin
-      DM.ATCadPd1.SetOrder(2);    // notafisc
-      DM.ATCadPd1.DisableControls;
-      DM.ATCadPd1.GoTop;
-      cNotaIni := copy(DM.ATCadPd1NOTAFISC.AsString,4,6);
-      while not DM.ATCadPd1.Eof do
-        begin
-          TotItemPag := 10;   // deixar sempre 2 linhas para mensagens. Obs: mudar tb no if...
-          Bitmap := TBitmap.Create;
-          try
-            Bitmap.LoadFromFile('C:\DANFE.bmp');
-            PrintBitmapRect(0,0,29.7,21,Bitmap);  // imprime imagem bmp do DANFE
+  // DANFE desenhado por codigo (A4 paisagem), lendo o XML autorizado da nota.
+  R := Sender as TBaseReport;
+  cNotaFin := '';
 
-            //Bitmap.LoadFromFile('C:\LOGO.bmp');
-            //PrintBitmapRect(3.2,0.8,6,3.5,Bitmap);  // imprime imagem bmp do LOGO REMED
-          finally
-            FreeAndNil(Bitmap);
+  DM.ATCadPd1.SetOrder(2);    // notafisc
+  DM.ATCadPd1.DisableControls;
+  DM.ATCadPd1.GoTop;
+  cNotaIni := copy(DM.ATCadPd1NOTAFISC.AsString,4,6);
+  while not DM.ATCadPd1.Eof do
+    begin
+      for y := 1 to 10 do
+        matriz[y] := '';
+      C.MsgPrinc := '';
+
+      nfCorrecao := (DM.ATCadPd1VALLIQFAT.Value = 0);   // nf de correcao
+
+      if lSegundaVez then
+        begin
+          DM.ATCadPd1.Edit;
+          Dm.ATCadPd1IMPDANFE.AsString := 'S';  // para nao imprimir danfe novamente
+          DM.ATCadCli.SetOrder(1);
+          DM.ATCadCli.Seek(DM.ATCadPd1CODCLI.AsString);
+          if (DM.ATCadCliEMAIL.AsString <> '') and (DM.ATCadPd1EMAIL.AsString = '') then
+            DM.ATCadPd1EMAIL.AsString     := '1';
+          DM.ATCadPd1.Post;
+        end;
+
+      DM.ATCadCli.SetOrder(1);
+      DM.ATCadCli.Seek(DM.ATCadPd1CODCLI.AsVariant);
+
+      // filtra itens somente da prenota atual
+      DM.ATCadPd2.DisableControls;
+      DM.ATCadPd2.Scoped := False;
+      if DM.ATCadEmpSEPARAPED.AsString = 'S' then
+        begin
+          DM.ATCadPd2.SetOrder(5);  // numped+descpro
+          DM.ATCadPd2.ScopeBegin := DM.ATCadPd1NUMPED.AsString;
+          DM.ATCadPd2.ScopeEnd   := DM.ATCadPd1NUMPED.AsString;
+        end
+      else
+        begin
+          DM.ATCadPd2.SetOrder(3);  // numprenot+descpro
+          DM.ATCadPd2.ScopeBegin := DM.ATCadPd1NUMPRENOT.AsString;
+          DM.ATCadPd2.ScopeEnd   := DM.ATCadPd1NUMPRENOT.AsString;
+        end;
+      DM.ATCadPd2.Scoped := True;
+
+      // ---- mensagens de "Dados adicionais"
+      if DM.ATCadPd1EMPENHO.AsString <> '' then
+        begin
+          C.MsgPrinc := DM.ATCadPd1MENSNOT1.AsString+' '+
+                        DM.ATCadPd1MENSNOT2.AsString+' '+
+                        DM.ATCadPd1MENSNOT3.AsString+' '+
+                        '- SETOR: '+DM.ATCadPd1CODSET.AsString+
+                        ' - ROTA: '+DM.ATCadPd1CODROT.AsString+
+                        '  -- Num. Empenho: '+DM.ATCadPd1EMPENHO.AsString;
+        end
+      else
+        if not nfCorrecao then
+          begin
+            C.MsgPrinc := DM.ATCadPd1MENSNOT1.AsString+' '+
+                          DM.ATCadPd1MENSNOT2.AsString+' '+
+                          DM.ATCadPd1MENSNOT3.AsString+' '+
+                          '- SETOR: '+DM.ATCadPd1CODSET.AsString+
+                          ' - ROTA: '+DM.ATCadPd1CODROT.AsString;
+          end
+        else
+          begin
+            // aqui os dados referentes a nf de correcao.
+            C.MsgPrinc := DM.ATCadPd1MENSNOT1.AsString;
+            recebetotaisnota(DM.ATCadPd1MENSNOT2.AsString);
+            recebetotaisnota(DM.ATCadPd1MENSNOT3.AsString);
+            recebetotaisnota(DM.ATCadPd1MENSNOT4.AsString);
+            recebetotaisnota(DM.ATCadPd1MENSNOT5.AsString);
           end;
 
-          SetFont('Arial',8);
-          Bold := True;
-
-          Bold := False;
-          nPagAtuNot := 1;
-
-          cNatu := natureza(DM.ATCadPd1NATOPE.AsVariant); // pega descricao do CFOP
-          nfCorrecao := False;
-          if (DM.ATCadPd1VALLIQFAT.Value = 0) then
-            nfCorrecao := True;   // nf de correcao
-
-          if DM.ATCadPd1NATOPE.Value < 4 then
-            cTipo := '1'   // nota de entrada
-          else
-            cTipo := '2';  // nota de saida
-
-          SetFont('Arial',10);
-          Bold := True;
-          PrintXY(3.5,1.1,'CM COMÉRCIO DE MEDICAMENTOS E PERFUMARIAS LTDA'); 
-          SetFont('Arial',6);
-          Bold := False;
-          //PrintXY(3.5,1.5,'Clara Maria A.A.DE L.Com de Med. e Perf-EIREL');
-          PrintXY(3.5,1.5,'MERCANTIL DE MEDICAMENTOS E PERFUMARIAS');
-          //PrintXY(6.5,1.5,'C.N.A.E: 4644-3/01');
-          SetFont('Arial',8);
-          PrintXY(3.5,1.9,'RUA CORAÇÃO DE MARIA, 141');
-          PrintXY(3.5,2.3,'SÃO JOSÉ - RECIFE - PE - CEP:50.020-400');
-          Bold := True;
-          PrintXY(3.5,2.7,'FONES:(81)3224-6653/7665/3369');
-          PrintXY(3.5,3.1,'Email: mercantil.medicamentos@outlook.com');
-          Bold := False;
-          //PrintXY(11,3.5,'AUT./MS: 1.04.724-6');
-
-          PrintXY(16.6,2.6,cTipo);
-          PrintBarCode128(RvSystemDANFE,1.2,20.2,DM.ATCadPd1CHAVEDANFE.AsString);
-          PrintXY(15,3.1,DM.ATCadPd1NOTAFISC.AsString);
-
-          // filtra tens somente da prenota atual devido somaitens()
-          DM.ATCadPd2.DisableControls;
-          DM.ATCadPd2.Scoped := False;
-          if DM.ATCadEmpSEPARAPED.AsString = 'S' then
-            begin
-              DM.ATCadPd2.SetOrder(5);  // numped+descpro
-              DM.ATCadPd2.ScopeBegin := DM.ATCadPd1NUMPED.AsString;
-              DM.ATCadPd2.ScopeEnd   := DM.ATCadPd1NUMPED.AsString;
-            end
-          else
-            begin
-              DM.ATCadPd2.SetOrder(3);  // numprenot+descpro
-              DM.ATCadPd2.ScopeBegin := DM.ATCadPd1NUMPRENOT.AsString;
-              DM.ATCadPd2.ScopeEnd   := DM.ATCadPd1NUMPRENOT.AsString;
-            end;
-
-          DM.ATCadPd2.Scoped := True;
-
-          nLinha := 3.1;
-          nTotPagNot := somaitens();   // retorna o total de paginas...
-          PrintXY(17.5,nLinha,'Pag: 1/ '+FloatToStr(nTotPagNot));
-
-          if DM.ATCadPd1FLAGSCAN.AsString = 'S' then
-            PrintXY(15.5,3.66,'0')
-          else
-            PrintXY(15.5,3.66,'0');  // serie da nota
-
-          FontRotation := 90;
-          PrintXY(2,3.5,DM.ATCadPd1NOTAFISC.AsString);
-          FontRotation := 0;
-
-          SetFont('Arial',5);
-          FontRotation := 90;
-          PrintXY(0.8,19.7,'RECEBEMOS DA MERCANTIL DE MEDICAMENTOS E PERFUMARIAS, O(S) PRODUTO(S) CONSTANTE(S) DESTA NOTA FISCAL INDICADA AO LADO');
-          FontRotation := 0;
-          SetFont('Arial',8);
-
-          cNatu := natureza(DM.ATCadPd1NATOPE.AsVariant); // pega descricao do CFOP
-          nLinha := 4.5;
-          PrintXY(3.5,nLinha,cNatu);                   // cfop + descricao do cfop
-          if False then
-             PrintXY(18.7,nLinha,'DANFE em contingência, impresso em decorrência de problemas técnicos')
-          else
-             PrintXY(18.7,nLinha,DM.ATCadPd1NUMPROTOC.AsString);  // numero do protocolo
-
-          nLinha := 5.15;
-          PrintXY(4,nLinha,'0559394-81');
-          PrintXY(14.5,nLinha,'19.454.639/0001-75');
-          PrintXY(8,nLinha,DM.ATCadPd1INSCSUBST.AsString);                     //
-
-          cChave := copy(DM.ATCadPd1CHAVEDANFE.AsString,01,4)+' '+
-                    copy(DM.ATCadPd1CHAVEDANFE.AsString,05,4)+' '+
-                    copy(DM.ATCadPd1CHAVEDANFE.AsString,09,4)+' '+
-                    copy(DM.ATCadPd1CHAVEDANFE.AsString,13,4)+' '+
-                    copy(DM.ATCadPd1CHAVEDANFE.AsString,17,4)+' '+
-                    copy(DM.ATCadPd1CHAVEDANFE.AsString,21,4)+' '+
-                    copy(DM.ATCadPd1CHAVEDANFE.AsString,25,4)+' '+
-                    copy(DM.ATCadPd1CHAVEDANFE.AsString,29,4)+' '+
-                    copy(DM.ATCadPd1CHAVEDANFE.AsString,33,4)+' '+
-                    copy(DM.ATCadPd1CHAVEDANFE.AsString,37,4)+' '+
-                    copy(DM.ATCadPd1CHAVEDANFE.AsString,41,4);
-          PrintXY(18.7,nLinha,cChave);
-
-          if lSegundaVez then
-            begin
-              DM.ATCadPd1.Edit;
-              Dm.ATCadPd1IMPDANFE.AsString := 'S';  // para nao imprimir danfe novamente
-              DM.ATCadCli.SetOrder(1);
-              DM.ATCadCli.Seek(DM.ATCadPd1CODCLI.AsString);
-              if (DM.ATCadCliEMAIL.AsString <> '') and (DM.ATCadPd1EMAIL.AsString = '') then
-                DM.ATCadPd1EMAIL.AsString     := '1';
-              DM.ATCadPd1.Post;
-            end;
-
-          DM.ATCadCli.SetOrder(1);
-          DM.ATCadCli.Seek(DM.ATCadPd1CODCLI.AsVariant);
-
-          nLinha := 6.1;
-          if DM.ATCadCliCODCLI.AsString = DM.ATCadEmpCODCLIBAL.AsString then
-            PrintXY(3.5,nLinha,DM.ATCadPd1NOMCLIPED.AsVariant+' - '+DM.ATCadCliCODCLI.AsString)
-          else
-            PrintXY(3.5,nLinha,DM.ATCadCliRAZSOCCLI.AsVariant+' - '+DM.ATCadCliCODCLI.AsString);
-
-          if DM.ATCadCliPESFISJUR.AsString = 'J' then
-            cCNPJ := formatacnpj(DM.ATCadCliCGCCLI.AsString)
-          else
-            cCNPJ := DM.ATCadCliCPFCLI.AsString;
-
-          PrintXY(19.5,nLinha,cCNPJ);
-          PrintXY(26,nLinha,FormatDateTime('dd/mm/yyyy',DM.ATCadPd1DTEMIS.AsVariant));                     //
-
-          nLinha := 6.75;
-          PrintXY(3.5,nLinha,DM.ATCadCliENDCLI.AsString);
-          PrintXY(16.5,nLinha,DM.ATCadCliBAIRCLI.AsString);
-
-          ccep := copy(DM.ATCadCliCEPCLI.AsString,1,5)+'-'+copy(DM.ATCadCliCEPCLI.AsString,6,3);
-          PrintXY(22,nLinha,ccep);
-
-          if DM.ATCadPd1DTSAIDA.Value = 0 then
-            PrintXY(26,nLinha,'')
-          else
-            PrintXY(26,nLinha,FormatDateTime('dd/mm/yyyy',DM.ATCadPd1DTSAIDA.AsVariant));
-
-          nLinha := 7.4;
-          PrintXY(3.5,nLinha,DM.ATCadCliCIDCLI.AsString);
-          cCampoAux := Copy(DM.ATCadCliTELCLI.AsString,1,8)+'-'+Copy(DM.ATCadCliTELCLI.AsString,9,8);
-          PrintXY(12,nLinha,cCampoAux);
-          PrintXY(18.5,nLinha,DM.ATCadCliESTCLI.AsString);
-
-          if DM.ATCadCliINSCESCLI.AsString <> '' then
-            cInsc := formatainsc(DM.ATCadCliINSCESCLI.AsString,DM.ATCadCliESTCLI.AsString)
-          else
-            cInsc := 'ISENTO';
-
-          PrintXY(19.5,nLinha,cInsc);
-          PrintXY(26,nLinha,'');
-
-          cnatu := FloatToStr(DM.ATCadPd1NATOPE.AsVariant);
-          cnatu := copy(cnatu,1,1)+'.'+copy(cnatu,3,3);
-
-          if Pos(cnatu,'1.102,1.202,5.908,5.910,'+
-                       '5.152,6.152,1.441,2.441,'+
-                       '5.911,5.912,5.913,5.914,'+
-                       '5.556,6.556,'+
-                       '5.917,5.918,5.927,5.949,'+
-                       '2.102,2.202,6.908,6.910,'+
-                       '6.911,6.912,6.913,6.914,'+
-                       '6.917,6.918,6.927,6.949,') = 0 then
-            begin
-              nLinha := 8.1;
-              if DM.ATCadPd1PRAZOLIM1.Value > 0 then
-                begin
-                  PrintXY(3.5,nLinha,DM.ATCadPd1NOTAFISC.AsString+'-1/'+DM.ATCadPd1NUMDUPLIC.AsString);
-                  PrintXY(6,nLinha,FormatDateTime('dd/mm/yyyy',DM.ATCadPd1DTEMIS.AsVariant+DM.ATCadPd1PRAZOLIM1.AsVariant));
-                  PrintXY(8,nLinha,Format('%10.2f',[DM.ATCadPd1VALFATPZ1.AsFloat]));
-                end;
-
-              if DM.ATCadPd1PRAZOLIM2.Value > 0 then
-                begin
-                  PrintXY(12,nLinha,DM.ATCadPd1NOTAFISC.AsString+'-2/'+DM.ATCadPd1NUMDUPLIC.AsString);
-                  PrintXY(14.5,nLinha,FormatDateTime('dd/mm/yyyy',DM.ATCadPd1DTEMIS.AsVariant+DM.ATCadPd1PRAZOLIM2.AsVariant));
-                  PrintXY(17,nLinha,Format('%10.2f',[DM.ATCadPd1VALFATPZ2.AsFloat]));
-                end;
-
-              if DM.ATCadPd1PRAZOLIM3.Value > 0 then
-                begin
-                  PrintXY(20.5,nLinha,DM.ATCadPd1NOTAFISC.AsString+'-3/'+DM.ATCadPd1NUMDUPLIC.AsString);
-                  PrintXY(23.5,nLinha,FormatDateTime('dd/mm/yyyy',DM.ATCadPd1DTEMIS.AsVariant+DM.ATCadPd1PRAZOLIM3.AsVariant));
-                  PrintXY(27,nLinha,Format('%10.2f',[DM.ATCadPd1VALFATPZ3.AsFloat]));
-                end;
-
-              nLinha := 8.4;
-              if DM.ATCadPd1PRAZOLIM4.Value > 0 then
-                begin
-                  PrintXY(3.5,nLinha,DM.ATCadPd1NOTAFISC.AsString+'-4/'+DM.ATCadPd1NUMDUPLIC.AsString);
-                  PrintXY(6,nLinha,FormatDateTime('dd/mm/yyyy',DM.ATCadPd1DTEMIS.AsVariant+DM.ATCadPd1PRAZOLIM4.AsVariant));
-                  PrintXY(8,nLinha,Format('%10.2f',[DM.ATCadPd1VALFATPZ4.AsFloat]));
-                end;
-
-              if DM.ATCadPd1PRAZOLIM5.Value > 0 then
-                begin
-                  PrintXY(12,nLinha,DM.ATCadPd1NOTAFISC.AsString+'-5/'+DM.ATCadPd1NUMDUPLIC.AsString);
-                  PrintXY(14.5,nLinha,FormatDateTime('dd/mm/yyyy',DM.ATCadPd1DTEMIS.AsVariant+DM.ATCadPd1PRAZOLIM5.AsVariant));
-                  PrintXY(17,nLinha,Format('%10.2f',[DM.ATCadPd1VALFATPZ5.AsFloat]));
-                end;
-
-              if DM.ATCadPd1PRAZOLIM6.Value > 0 then
-                begin
-                  PrintXY(20.5,nLinha,DM.ATCadPd1NOTAFISC.AsString+'-6/'+DM.ATCadPd1NUMDUPLIC.AsString);
-                  PrintXY(23.5,nLinha,FormatDateTime('dd/mm/yyyy',DM.ATCadPd1DTEMIS.AsVariant+DM.ATCadPd1PRAZOLIM6.AsVariant));
-                  PrintXY(27,nLinha,Format('%10.2f',[DM.ATCadPd1VALFATPZ6.AsFloat]));
-                end;
-            end;
-
-          nLinha := 9.3;
-          PrintXY(6.5,nLinha,Format('%10.2f',[DM.ATCadPd1VALBASICM.AsFloat]));
-          PrintXY(11.5,nLinha,Format('%10.2f',[DM.ATCadPd1VALICMNOT.AsFloat]));
-          PrintXY(16.5,nLinha,Format('%10.2f',[DM.ATCadPd1VALBASRET.AsFloat]));
-          PrintXY(21.5,nLinha,Format('%10.2f',[DM.ATCadPd1VALICMRET.AsFloat]));
-          if nfCorrecao then     // nf de correcao
-            PrintXY(27,nLinha,Format('%10.2f',[0.00]))
-          else
-            PrintXY(27,nLinha,Format('%10.2f',[DM.ATCadPd1TOTFATBRU.AsFloat]));
-            //PrintXY(27,nLinha,Format('%10.2f',[DM.ATCadPd1TOTBRUDANF.AsFloat]));
-
-          nLinha := 9.9;
-          PrintXY(6.5,nLinha,Format('%10.2f',[DM.ATCadPd1VALFRETE.AsFloat]));
-          PrintXY(11.5,nLinha,Format('%10.2f',[0.00]));
-          PrintXY(16.5,nLinha,Format('%10.2f',[0.00]));
-          PrintXY(21.5,nLinha,Format('%10.2f',[0.00]));
-          PrintXY(27,nLinha,Format('%10.2f',[DM.ATCadPd1VALLIQFAT.AsFloat+
-                                             DM.ATCadPd1VALICMRET.AsFloat+
-                                             DM.ATCadPd1VALRETICM.AsFloat+
-                                             DM.ATCadPd1VALFRETE.AsFloat+
-                                             DM.ATCadPd1VALREPASS.AsFloat]));
-
-          SetFont('Arial',5);
-          Bold := True;
-          PrintXY(13.5,12.77,'NCM/SH');
-          PrintXY(17.15,12.77,'%Desc');
-          PrintXY(19.5,12.77,'Subst');
-          SetFont('Arial',8);
-
-          if DM.ATCadPd1CODTRA.AsString <> '' then
-            begin
-              DM.ATCadTra.SetOrder(1);
-              DM.ATCadTra.Seek(DM.ATCadPd1CODTRA.AsVariant);
-              nLinha := 10.9;
-              PrintXY(3.5,nLinha,DM.ATCadTraNOMTRA.AsVariant);
-              PrintXY(18,nLinha,'1');
-              PrintXY(19.5,nLinha,DM.ATCadTraPLACAVEI.AsVariant);
-              PrintXY(22,nLinha,DM.ATCadTraESTTRA.AsVariant);
-              cCNPJ := formatacnpj(DM.ATCadTraCGCTRA.AsString);
-              PrintXY(24,nLinha,cCNPJ);
-              nLinha := 11.5;
-              PrintXY(3.5,nLinha,DM.ATCadTraENDTRA.AsString+' - '+DM.ATCadTraBAIRTRA.AsString);
-              PrintXY(15.5,nLinha,DM.ATCadTraCIDTRA.AsVariant);
-              PrintXY(22,nLinha,DM.ATCadTraESTTRA.AsVariant);
-              PrintXY(24,nLinha,DM.ATCadTraINSCTRA.AsVariant);
-              nLinha := 12.1;
-              PrintXY(4.5,nLinha,DM.ATCadPd1VOLUMES.AsVariant);
-              PrintXY(6,nLinha,'CAIXA(S)');
-              PrintXY(23.5,nLinha,DM.ATCadPd1PESOBRU.AsVariant);
-              PrintXY(27.5,nLinha,DM.ATCadPd1PESO.AsVariant);
-            end;
-
-          SetFont('Courier new',7);
-          Bold := True;
-
-          if DM.ATCadPd1EMPENHO.AsString <> '' then
-            begin
-              PrintXY(3.5,16.5,DM.ATCadPd1MENSNOT1.AsString+' '+
-                               DM.ATCadPd1MENSNOT2.AsString+' '+
-                               DM.ATCadPd1MENSNOT3.AsString+' '+
-                               '- SETOR: '+DM.ATCadPd1CODSET.AsString+
-                               ' - ROTA: '+DM.ATCadPd1CODROT.AsString+
-                               '  -- Num. Empenho: '+DM.ATCadPd1EMPENHO.AsString);
-            end
-          else
-            if not nfCorrecao then
-              begin
-                PrintXY(3.5,16.5,DM.ATCadPd1MENSNOT1.AsString+' '+
-                                 DM.ATCadPd1MENSNOT2.AsString+' '+
-                                 DM.ATCadPd1MENSNOT3.AsString+' '+
-                                 '- SETOR: '+DM.ATCadPd1CODSET.AsString+
-                                 ' - ROTA: '+DM.ATCadPd1CODROT.AsString);
-              end
-            else
-              begin
-                // aqui os dados referentes a nf de correcao.
-                PrintXY(3.5,16.5,DM.ATCadPd1MENSNOT1.AsString);
-                recebetotaisnota(DM.ATCadPd1MENSNOT2.AsString);
-                recebetotaisnota(DM.ATCadPd1MENSNOT3.AsString);
-                recebetotaisnota(DM.ATCadPd1MENSNOT4.AsString);
-                recebetotaisnota(DM.ATCadPd1MENSNOT5.AsString);
-              end;
-
-          //cDspCliente := '';
-          //if (DM.ATCadCliALVARA.AsString <> '') then
-          //  cDspCliente := '  ////  DSP CLIENTE=> '+DM.ATCadCliALVARA.AsString;
-          //recebetotaisnota('DSP REMED => 3.4.57.4.0960.002'+cDspCliente );
-
-          if (DM.ATCadPd1TOTBRUREP.AsFloat > 0) then
-            begin
-              //recebetotaisnota('* TOT. PROD. S/ REPASSE: '+DM.ATCadPd1TOTBRUREP.AsFloat);
-              recebetotaisnota('REPASSE ICMS: '+DM.ATCadPd1VALREPASS.AsString);
-            end;
-
-          if (DM.ATCadPd1VALTOTCRED.AsFloat > 0) then
-            recebetotaisnota('CRED.ICMS NAO LANCADO PELA ENTRADA: '+DM.ATCadPd1VALTOTCRED.AsString);
-
-          //if (DM.ATCadCliCODCLI.AsString = '000177') then
-          //  recebetotaisnota('////  DESPACHO ICMS-MD No. 015/2002');
-
-          nTotBas   := 0;
-          cLinhaBas := '';
-          if (DM.ATCadPd1VALBASICM1.AsFloat > 0) then
-            begin
-              nTotBas := nTotBas + 1;
-              cLinhaBas := cLinhaBas +'BC 7% ==> '+DM.ATCadPd1VALBASICM1.AsString+
-                                      '  ICMS ==> '+DM.ATCadPd1VALICMNOT1.AsString
-            end;
-          if (DM.ATCadPd1VALBASICM2.AsFloat > 0) then
-            begin
-              nTotBas := nTotBas + 1;
-              cLinhaBas := cLinhaBas +'BC 12% ==> '+DM.ATCadPd1VALBASICM2.AsString+
-                                      '  ICMS ==> '+DM.ATCadPd1VALICMNOT2.AsString
-            end;
-          if (DM.ATCadPd1VALBASICM3.AsFloat > 0) then
-            begin
-              nTotBas := nTotBas + 1;
-              cLinhaBas := cLinhaBas +'BC 18% ==> '+DM.ATCadPd1VALBASICM3.AsString+
-                                      '  ICMS ==> '+DM.ATCadPd1VALICMNOT3.AsString
-            end;
-          if (DM.ATCadPd1VALBASICM4.AsFloat > 0) then
-            begin
-              nTotBas := nTotBas + 1;
-              cLinhaBas := cLinhaBas +'BC 25% ==> '+DM.ATCadPd1VALBASICM4.AsString+
-                                      '  ICMS ==> '+DM.ATCadPd1VALICMNOT4.AsString
-            end;
-          if nTotBas > 1 then
-            recebetotaisnota(cLinhaBas);
-
-          if (DM.ATCadPd1VALRETICM.AsFloat > 0) then
-            recebetotaisnota('RETORNO DO ICMS: '+DM.ATCadPd1VALRETICM.AsString);
-
-          if (DM.ATCadPd1VALDESVAR.AsFloat > 0) and (DM.ATCadPd1DSCRODAPE.AsString = 'S') then
-            recebetotaisnota('DESCONTO VAREJO: '+DM.ATCadPd1VALDESVAR.AsString);
-
-          if (DM.ATCadPd1TOTDESPRO.AsFloat > 0) and (DM.ATCadPd1DSCRODAPE.AsString = 'S') then
-            recebetotaisnota('DESC. PRODUTOS: '+DM.ATCadPd1TOTDESPRO.AsString);
-
-          if (DM.ATCadPd1VALDESCOM.AsFloat > 0) and (DM.ATCadPd1DSCRODAPE.AsString = 'S') then
-            begin
-              if (DM.ATCadPd1DESCESP.AsFloat > 0) then
-                recebetotaisnota('DESCONTO ESPECIAL: '+DM.ATCadPd1VALDESCOM.AsString)
-              else
-                recebetotaisnota('DESCONTO COMERCIAL: '+DM.ATCadPd1VALDESCOM.AsString);
-            end;
-
-          if (DM.ATCadPd1VALCONFIS.AsFloat > 0)  then
-            recebetotaisnota('Isent.Pis/Cofins: '+DM.ATCadPd1VALCONFIS.AsString);
-
-          if (DM.ATCadPd1DECR24891.AsFloat > 0)  then
-            recebetotaisnota('DESCONTO DECRETO 28044: '+DM.ATCadPd1DECR24891.AsString);
-
-          if (DM.ATCadPd1DECR27541.AsFloat > 0)  then
-            recebetotaisnota('DESCONTO DECRETO 27541: '+DM.ATCadPd1DECR27541.AsString);
-
-          nTotItens := 0;
-          nFator    := 0.3;     // usado para pular linha a cada 0.3 milimetros
-
-          letras  := '';
-          menspro := '';
-          DM.ATCadPd2.GoTop;
-          while not DM.ATCadPd2.Eof do
-            begin
-              if (DM.ATCadPd2QUANTFAT.Value > 0) then
-                begin
-                  DM.ATCadPro.SetOrder(1);
-                  DM.ATCadPro.Seek(DM.ATCadPd2CODPRO.AsString);
-
-                  // o uso de fontes mono-espaçadas nos relatórios (aquelas em que qualquer
-                  // caracter possui o mesmo tamanho), por exemplo a Courier new.
-                  // Essa não é uma boa técnica, porém não é regra.
-                  // Eu, particularmente, prefiro as fontes TrueType Verdana ou Tahoma.
-                  SetFont('Courier new',7);
-                  Bold := True;
-
-                  if nPagAtuNot = 1 then
-                    nLinha := nfator+12.8  // 12.8 corresponde a linha na primeira pagina
-                  else
-                    nLinha := nfator+6.1;  // 6 corresponde a linha nas paginas maiores que 1
-
-                  if (DM.ATCadProCLASFISC.AsString = 'S') and (Pos(DM.ATCadProOPCAO.AsString,'P,N')>0) then
-                    PrintXY(3.3,nLinha,DM.ATCadPd2CODPRO.AsVariant+DM.ATCadProOPCAO.AsVariant+'.')
-                  else
-                    PrintXY(3.3,nLinha,DM.ATCadPd2CODPRO.AsVariant+DM.ATCadProOPCAO.AsVariant);
-
-                  if (DM.ATCadProREPASSE.AsString = '*') and (DM.ATCadPd1VALREPASS.AsFloat > 0) then
-                    PrintXY(4.5,nLinha,'*');
-
-                  menspro := '';
-                  if DM.ATCadProMENSPRO.AsString <> '' then
-                    menspro := '('+DM.ATCadProMENSPRO.AsString+')';
-
-                  IF (DM.ATCadCliDEC24891.AsString = 'S') AND (DM.ATCadProDEC24891.AsString = 'S') AND
-                     (DM.ATCadPd2DEC24891.AsString = 'S') AND (Pos('H',letras) = 0) then
-                    begin
-                      letras := letras + 'H';
-                      menspro := '(H)';
-                      recebemenspro('H');  // QUARDA NA MATRIZ PARA MOSTRAR NOS DADOS ADCIONAIS
-                    end
-                  ELSE IF (DM.ATCadCliDEC27541.AsString = 'S') and (DM.ATCadProDEC27541.AsString = 'S') AND
-                      (DM.ATCadPd2DEC27541.AsString = 'S') AND (Pos('I',letras) = 0) then
-                    begin
-                      letras   := letras + 'I';
-                      menspro := '(I)';
-                      recebemenspro('I');  // QUARDA NA MATRIZ PARA MOSTRAR NOS DADOS ADCIONAIS
-                    end
-                  ELSE IF (moperfisc = '1') AND (DM.ATCadProMENSPRO.AsString = 'A') then
-                      letras   := letras + ''
-                  ELSE IF (DM.ATCadCliICMRETIDO.AsString = 'S') AND (Pos(micmretido,'245') <> 0) then
-                      letras   := letras + ''
-                  ELSE IF (DM.ATCadProMENSPRO.AsString <> '') AND (Pos(DM.ATCadProMENSPRO.AsString,letras) = 0) then
-                    begin
-                      letras   := letras + DM.ATCadProMENSPRO.AsString;
-                      menspro := '('+DM.ATCadProMENSPRO.AsString+')';
-                      recebemenspro(DM.ATCadProMENSPRO.AsString); // QUARDA NA MATRIZ PARA MOSTRAR NOS DADOS ADCIONAIS
-                    end;
-
-                  PrintXY(4.7,nLinha,DM.ATCadPd2DESCPRO.AsString);
-                  PrintXY(11,nLinha,menspro);
-
-                  DM.ATCadPri.SetOrder(1);
-                  DM.ATCadPri.Seek(DM.ATCadProCODPRI.AsString);
-                  if (DM.ATCadPriCODPRI.AsString = DM.ATCadProCODPRI.AsString) then
-                    PrintXY(11.5,nLinha,DM.ATCadPriLISTAPRI.AsString);
-
-                  PrintXY(13.2,nLinha,DM.ATCadProCLASSFISC.AsString);
-
-                  cLot1 := '';
-
-                  DM.ATCadLtp.SetOrder(2);
-                  DM.ATCadLtp.Seek(DM.ATCadPd1NUMPED.AsString+DM.ATCadPd2CODPRO.AsString);
-                  IF DM.ATCadLtp.Found then
-                    begin
-                      cLot1 := DM.ATCadLtpNUMLOTE.AsString;
-                      PrintXY(15,nLinha,DM.ATCadLtpNUMLOTE.AsString);
-
-                      LtQtdeFat := DM.ATCadLtpQTDEFAT.AsVariant;
-                      aux := DM.ATCadLtpNUMPED.AsString+DM.ATCadLtpCODPRO.AsString+DM.ATCadLtpNUMLOTE.AsString ;
-                      // DEVIDO TER LOTES IGUAIS, DE NOTAS DE ENTRADA DIFERENTES.
-                      // AS ETIQUETAS SAEM COM "CODSETETQ" DIFERENTES.
-
-                      DM.ATCadLtp.Next;
-                      while (DM.ATCadLtpNUMPED.AsString+DM.ATCadLtpCODPRO.AsString+DM.ATCadLtpNUMLOTE.AsString = aux) and
-                            (not DM.ATCadLtp.Eof) do
-                        begin
-                          LtQtdeFat := LtQtdeFat + DM.ATCadLtpQTDEFAT.AsVariant;
-                          DM.ATCadLtp.Next;
-                        end;
-                    end;
-
-                  PrintXY(16.4,nLinha,Format('%10.2f',[DM.ATCadPd2DESCBONIF.AsFloat]));
-
-                  IF (DM.ATCadProPREVENDA2.AsFloat > 0) and (DM.ATCadCliINSCESCLI.AsString <> '') then
-                    PrintXY(17.6,nLinha,Format('%10.2f',[DM.ATCadProPREVENDA2.AsFloat]));
-
-                  PrintXY(18.7,nLinha,Format('%10.2f',[DM.ATCadPd2VALICMRET.AsFloat]));
-                  PrintXY(20.4,nLinha,DM.ATCadPd2CFOP.AsString);
-                  PrintXY(21.4,nLinha,DM.ATCadPd2SITTRIB.AsString);
-
-                  IF DM.ATCadPd2CODAPR.AsString = '999'  then
-                    PrintXY(22.1,nLinha,DM.ATCadProUNIDPRO.AsString)
-                  ELSE
-                    begin
-                      DM.ATCadApr.SetOrder(1);
-                      DM.ATCadapr.Seek(DM.ATCadPd2CODAPR.AsString);
-                      PrintXY(22.1,nLinha,DM.ATCadAprUNID.AsString);
-                    end;
-
-                  if cLot1 = '' then
-                    PrintXY(23.7,nLinha,DM.ATCadPd2QUANTFAT.AsVariant)
-                  else
-                    PrintXY(23.7,nLinha,IntToStr(LtQtdeFat));
-
-                  PrintXY(24.3,nLinha,Format('%10.2f',[DM.ATCadPd2PREVENDANF.AsFloat]));
-                  PrintXY(26.3,nLinha,Format('%10.2f',[DM.ATCadPd2PREVENDANF.AsFloat*
-                                                    (DM.ATCadPd2QUANTFAT.AsFloat*(1-(DM.ATCadPd2DESCBONIF.AsFloat/100)))]));
-                  PrintXY(28.2,nLinha,DM.ATCadPd2ALIQUOTA.AsString);
-                  nFator := nFator + 0.3;
-
-                  DM.ATCadLtp.SetOrder(2);
-                  DM.ATCadLtp.Seek(DM.ATCadPd1NUMPED.AsString+DM.ATCadPd2CODPRO.AsString);
-                  IF DM.ATCadLtp.Found then
-                    begin
-                      // soma total de itens do mesmo lote
-                      while (DM.ATCadLtpNUMPED.AsString+DM.ATCadLtpCODPRO.AsString =
-                             DM.ATCadPd1NUMPED.AsString+DM.ATCadPd2CODPRO.AsString) and
-                             (not DM.ATCadLtp.Eof) do
-                        begin
-                          if cLot1 <> DM.ATCadLtpNUMLOTE.AsString then
-                            begin
-                              if DM.ATCadEmpSEPARAPED.AsString = 'S' then
-                                begin
-                                  if (nTotItens >= TotItemPag) OR
-                                     (DM.ATCadPd2NUMPED.AsString <> DM.ATCadPd1NUMPED.AsString) then
-                                    begin
-                                      nTotItens := 0;
-                                      nPagAtuNot := nPagAtuNot + 1;
-                                    end;
-                                end
-                              else
-                                begin
-                                  if (nTotItens >= TotItemPag) OR
-                                     (DM.ATCadPd2NUMPRENOT.AsString <> DM.ATCadPd1NUMPRENOT.AsString) then
-                                    begin
-                                      nTotItens := 0;
-                                      nPagAtuNot := nPagAtuNot + 1;
-                                    end;
-                                end;
-
-                              if nPagAtuNot = 1 then
-                                nLinha := nfator+12.8  // 12.8 corresponde a linha na primeira pagina
-                              else
-                                nLinha := nfator+6.1;  // 6 corresponde a linha nas paginas maiores que 1
-                              PrintXY(15,nLinha,DM.ATCadLtpNUMLOTE.AsString);
-
-                              LtQtdeFat := DM.ATCadLtpQTDEFAT.AsVariant;
-                              aux := DM.ATCadLtpNUMPED.AsString+DM.ATCadLtpCODPRO.AsString+DM.ATCadLtpNUMLOTE.AsString ;
-
-                              // DEVIDO TER LOTES IGUAIS, DE NOTAS DE ENTRADA DIFERENTES.
-                              // AS ETIQUETAS SAEM COM "CODSETETQ" DIFERENTES.
-
-                              DM.ATCadLtp.Next;
-                              while (DM.ATCadLtpNUMPED.AsString+DM.ATCadLtpCODPRO.AsString+DM.ATCadLtpNUMLOTE.AsString = aux) and
-                                    (not DM.ATCadLtp.Eof) do
-                                begin
-                                  LtQtdeFat := LtQtdeFat + DM.ATCadLtpQTDEFAT.AsVariant;
-                                  DM.ATCadLtp.Next;
-                                end;
-
-                              nTotItens := nTotItens + 1;
-                              PrintXY(23.7,nLinha,IntToStr(LtQtdeFat));
-                              nFator := nFator + 0.3;
-                            end
-                          else
-                            DM.ATCadLtp.Next;
-                        end;
-                    end;
-
-                  nTotItens := nTotItens + 1;
-                  DM.ATCadPd2.Next;
-
-                  while (DM.ATCadPd2QUANTFAT.AsVariant = 0) and
-                        (not DM.ATCadPd2.Eof) do
-                    begin
-                      DM.ATCadPd2.Next;
-                    end;
-
-                  SetFont('Arial',8);
-                  if (nTotItens >= TotItemPag) and (not DM.ATCadPd2.Eof) then
-                    Begin
-                      SetFont('Courier new',7);
-                      Bold := True;
-                      PrintXY(3.2,17.50,matriz[1]);
-                      PrintXY(3.2,17.80,matriz[2]);
-                      PrintXY(3.2,18.10,matriz[3]);
-                      PrintXY(3.2,18.40,matriz[4]);
-                      PrintXY(3.2,18.70,matriz[5]);
-                      PrintXY(3.2,19.00,matriz[6]);
-                      PrintXY(3.2,19.30,matriz[7]);
-                      PrintXY(3.2,19.60,matriz[8]);
-                      PrintXY(3.2,19.90,matriz[9]);
-                      PrintXY(3.2,20.20,matriz[10]);
-                      for y := 1 to 10 do
-                        begin
-                          matriz[y] := '';
-                        end;
-                      letras  := '';
-                      menspro := '';
-                      nTotItens := 0;
-                      TotItemPag := 33;     // a partir da segunda pagina...
-                      nFator    := 0.3;     // usado para pular linha a cada 0.3 milimetros
-                      nPagAtuNot := nPagAtuNot + 1;
-
-                      NewPage;
-                      Bitmap := TBitmap.Create;
-                      try
-                      Bitmap.LoadFromFile('C:\DANFE2.bmp');
-                      PrintBitmapRect(0,0,29.7,21,Bitmap);  // imprime imagem bmp do DANFE
-
-                      //Bitmap.LoadFromFile('C:\LOGO.bmp');
-                      //PrintBitmapRect(3.2,0.8,6,3.5,Bitmap);  // imprime imagem bmp do LOGO REMED
-                      finally
-                        FreeAndNil(Bitmap);
-                      end;
-
-                      SetFont('Arial',10);
-                      Bold := True;
-                      PrintXY(3.5,1.1,'CM COMÉRCIO DE MEDICAMENTOS E PERFUMARIAS LTDA'); 
-                      SetFont('Arial',6);
-                      Bold := False;
-                      //PrintXY(3.5,1.5,'Clara Maria A.A.DE L.Com de Med. e Perf-EIREL');
-                      PrintXY(3.5,1.5,'MERCANTIL DE MEDICAMENTOS E PERFUMARIAS');
-                      //PrintXY(6.5,1.5,'C.N.A.E: 4644-3/01');
-                      SetFont('Arial',8);
-                      PrintXY(3.5,1.9,'RUA CORAÇÃO DE MARIA, 141');
-                      PrintXY(3.5,2.3,'SÃO JOSÉ - RECIFE - PE - CEP:50.020-400');
-                      Bold := True;
-                      PrintXY(3.5,2.7,'FONES:(81)3224-6653/7665 - FAX:(81)3224-3369');
-                      PrintXY(3.5,3.1,'Email: mercantil.medicamentos@outlook.com');
-                      //Bold := False;
-                      //PrintXY(6.5,3.1,'LIC.VIG.SANITARIA: 3.4.57.0960.002');
-                      //Bold := True;
-                      //PrintXY(6.5,3.5,'E-Mail: remed@remed.com.br');
-                      //Bold := False;
-
-                      SetFont('Arial',8);
-                      Bold := False;
-                      PrintXY(16.6,2.6,cTipo);
-                      PrintBarCode128(RvSystemDANFE,1.2,20.2,DM.ATCadPd1CHAVEDANFE.AsString);
-                      PrintXY(15,3.1,DM.ATCadPd1NOTAFISC.AsString);
-
-                      nLinha := 3.1;
-                      PrintXY(17.5,nLinha,'Pag: '+FloatToStr(nPagAtuNot)+'/'+FloatToStr(nTotPagNot));
-                      PrintXY(15.5,3.66,'0');  // serie da nota
-
-                      FontRotation := 90;
-                      PrintXY(2,3.5,DM.ATCadPd1NOTAFISC.AsString);
-                      FontRotation := 0;
-
-                      nLinha := 4.5;
-                      cNatu := natureza(DM.ATCadPd1NATOPE.AsVariant); // pega descricao do CFOP
-                      PrintXY(3.5,nLinha,cNatu);                   // cfop + descricao do cfop
-                      if False then
-                         PrintXY(18.7,nLinha,'DANFE em contingência, impresso em decorrência de problemas técnicos')
-                      else
-                         PrintXY(18.7,nLinha,DM.ATCadPd1NUMPROTOC.AsString);  // numero do protocolo
-
-                      nLinha := 5.15;
-                      PrintXY(4,nLinha,'0559394-81');
-                      PrintXY(14.5,nLinha,'19.454.639/0001-75');
-
-                      SetFont('Arial',5);
-                      Bold := True;
-                      PrintXY(13.5,6,'NCM/SH');
-                      PrintXY(17.15,6,'%Desc');
-                      PrintXY(19.5,6,'Subst');
-                      SetFont('Arial',8);
-
-                      SetFont('Arial',5);
-                      FontRotation := 90;
-                      PrintXY(0.8,19.7,'RECEBEMOS DA MERCANTIL DE MEDICAMENTOS E PERFUMARIAS, O(S) PRODUTO(S) CONSTANTE(S) DESTA NOTA FISCAL INDICADA AO LADO');
-                      FontRotation := 0;
-                      SetFont('Arial',8);
-
-                      PrintXY(8,nLinha,DM.ATCadPd1INSCSUBST.AsString);                     //
-                      PrintXY(18.7,nLinha,cChave);
-
-                      nTotItens := 0;
-                      nFator    := 0.3;     // usado para pular linha a cada 0.3 milimetros
-
-                      letras  := '';
-                      menspro := '';
-                    end
-                  else if DM.ATCadPd2.Eof then
-                    begin
-                      SetFont('Courier new',7);
-                      Bold := True;
-                      PrintXY(3.2,17.50,matriz[1]);
-                      PrintXY(3.2,17.80,matriz[2]);
-                      PrintXY(3.2,18.10,matriz[3]);
-                      PrintXY(3.2,18.40,matriz[4]);
-                      PrintXY(3.2,18.70,matriz[5]);
-                      PrintXY(3.2,19.00,matriz[6]);
-                      PrintXY(3.2,19.30,matriz[7]);
-                      PrintXY(3.2,19.60,matriz[8]);
-                      PrintXY(3.2,19.90,matriz[9]);
-                      PrintXY(3.2,20.20,matriz[10]);
-                      for y := 1 to 10 do
-                        begin
-                          matriz[y] := '';
-                        end;
-                    end;
-                end
-              else
-                DM.ATCadPd2.Next;
-            end;
-
-            if nfCorrecao then  // nf de correcao
-              begin
-                SetFont('Courier new',7);
-                Bold := True;
-                PrintXY(3.2,17.50,matriz[1]);  // mensagem2
-                PrintXY(3.2,17.80,matriz[2]);  // mensagem3
-                PrintXY(3.2,18.10,matriz[3]);  // mensagem4
-                PrintXY(3.2,18.40,matriz[4]);  // mensagem5
-                for y := 1 to 10 do
-                  begin
-                    matriz[y] := '';
-                  end;
-              end;
-
-            cNotaFin := copy(DM.ATCadPd1NOTAFISC.AsString,4,6);
-            DM.ATCadPd1.Next;
-            if (not DM.ATCadPd1.Eof) then
-              NewPage;
+      if (DM.ATCadPd1TOTBRUREP.AsFloat > 0) then
+        recebetotaisnota('REPASSE ICMS: '+DM.ATCadPd1VALREPASS.AsString);
+
+      if (DM.ATCadPd1VALTOTCRED.AsFloat > 0) then
+        recebetotaisnota('CRED.ICMS NAO LANCADO PELA ENTRADA: '+DM.ATCadPd1VALTOTCRED.AsString);
+
+      nTotBas   := 0;
+      cLinhaBas := '';
+      if (DM.ATCadPd1VALBASICM1.AsFloat > 0) then
+        begin
+          nTotBas := nTotBas + 1;
+          cLinhaBas := cLinhaBas +'BC 7% ==> '+DM.ATCadPd1VALBASICM1.AsString+
+                                  '  ICMS ==> '+DM.ATCadPd1VALICMNOT1.AsString
         end;
+      if (DM.ATCadPd1VALBASICM2.AsFloat > 0) then
+        begin
+          nTotBas := nTotBas + 1;
+          cLinhaBas := cLinhaBas +'BC 12% ==> '+DM.ATCadPd1VALBASICM2.AsString+
+                                  '  ICMS ==> '+DM.ATCadPd1VALICMNOT2.AsString
+        end;
+      if (DM.ATCadPd1VALBASICM3.AsFloat > 0) then
+        begin
+          nTotBas := nTotBas + 1;
+          cLinhaBas := cLinhaBas +'BC 18% ==> '+DM.ATCadPd1VALBASICM3.AsString+
+                                  '  ICMS ==> '+DM.ATCadPd1VALICMNOT3.AsString
+        end;
+      if (DM.ATCadPd1VALBASICM4.AsFloat > 0) then
+        begin
+          nTotBas := nTotBas + 1;
+          cLinhaBas := cLinhaBas +'BC 25% ==> '+DM.ATCadPd1VALBASICM4.AsString+
+                                  '  ICMS ==> '+DM.ATCadPd1VALICMNOT4.AsString
+        end;
+      if nTotBas > 1 then
+        recebetotaisnota(cLinhaBas);
+
+      if (DM.ATCadPd1VALRETICM.AsFloat > 0) then
+        recebetotaisnota('RETORNO DO ICMS: '+DM.ATCadPd1VALRETICM.AsString);
+
+      if (DM.ATCadPd1VALDESVAR.AsFloat > 0) and (DM.ATCadPd1DSCRODAPE.AsString = 'S') then
+        recebetotaisnota('DESCONTO VAREJO: '+DM.ATCadPd1VALDESVAR.AsString);
+
+      if (DM.ATCadPd1TOTDESPRO.AsFloat > 0) and (DM.ATCadPd1DSCRODAPE.AsString = 'S') then
+        recebetotaisnota('DESC. PRODUTOS: '+DM.ATCadPd1TOTDESPRO.AsString);
+
+      if (DM.ATCadPd1VALDESCOM.AsFloat > 0) and (DM.ATCadPd1DSCRODAPE.AsString = 'S') then
+        begin
+          if (DM.ATCadPd1DESCESP.AsFloat > 0) then
+            recebetotaisnota('DESCONTO ESPECIAL: '+DM.ATCadPd1VALDESCOM.AsString)
+          else
+            recebetotaisnota('DESCONTO COMERCIAL: '+DM.ATCadPd1VALDESCOM.AsString);
+        end;
+
+      if (DM.ATCadPd1VALCONFIS.AsFloat > 0)  then
+        recebetotaisnota('Isent.Pis/Cofins: '+DM.ATCadPd1VALCONFIS.AsString);
+
+      if (DM.ATCadPd1DECR24891.AsFloat > 0)  then
+        recebetotaisnota('DESCONTO DECRETO 28044: '+DM.ATCadPd1DECR24891.AsString);
+
+      if (DM.ATCadPd1DECR27541.AsFloat > 0)  then
+        recebetotaisnota('DESCONTO DECRETO 27541: '+DM.ATCadPd1DECR27541.AsString);
+
+      // ---- XML autorizado -> DANFE
+      C.Arq     := DnfArquivoXml;
+      C.NotaDB  := DM.ATCadPd1NOTAFISC.AsString;
+      C.ChaveDB := DM.ATCadPd1CHAVEDANFE.AsString;
+      C.ProtDB  := DM.ATCadPd1NUMPROTOC.AsString;
+      if DnfCarregaXml(C) then
+        begin
+          DnfMarcas(C);      // legendas (A)..(I) dos itens -> matriz[]
+          for y := 1 to 10 do
+            C.Matriz[y] := matriz[y];
+          DnfDesenha(R, RvSystemDANFE, C);
+        end
+      else
+        DnfAviso(R, C);
+
+      for y := 1 to 10 do
+        matriz[y] := '';
+
+      cNotaFin := copy(DM.ATCadPd1NOTAFISC.AsString,4,6);
+      DM.ATCadPd1.Next;
+      if (not DM.ATCadPd1.Eof) then
+        R.NewPage;
     end;
 
-    if cNotaIni = cNotaFin then
-      begin
+  if cNotaIni = cNotaFin then
+    begin
+      if DirectoryExists('c:\NFCe em Dephi xe5\') then
+        RvSystemDANFE.OutputFileName := 'c:\DATANET\PDF\'+cNotaIni+'.PDF';
 
-        if DirectoryExists('c:\NFCe em Dephi xe5\') then
-          RvSystemDANFE.OutputFileName := 'c:\DATANET\PDF\'+cNotaIni+'.PDF';
+      if DirectoryExists('f:\datanet') then
+        RvSystemDANFE.OutputFileName := 'f:\DATANET\PDF\'+cNotaIni+'.PDF';
 
-        if DirectoryExists('f:\datanet') then
-          RvSystemDANFE.OutputFileName := 'f:\DATANET\PDF\'+cNotaIni+'.PDF';
+      if DirectoryExists('g:\datanet') then
+        RvSystemDANFE.OutputFileName := 'g:\DATANET\PDF\'+cNotaIni+'.PDF';
+    end
+  else
+    begin
+      if DirectoryExists('c:\NFCe em Dephi xe5\') then
+        RvSystemDANFE.OutputFileName := 'c:\DATANET\PDF\'+cNotaIni+' A '+cNotaFin+'.PDF';
 
-        if DirectoryExists('g:\datanet') then
-          RvSystemDANFE.OutputFileName := 'g:\DATANET\PDF\'+cNotaIni+'.PDF';
-      end
-    else
-      begin
-        if DirectoryExists('c:\NFCe em Dephi xe5\') then
-          RvSystemDANFE.OutputFileName := 'c:\DATANET\PDF\'+cNotaIni+' A '+cNotaFin+'.PDF';
+      if DirectoryExists('f:\datanet') then
+        RvSystemDANFE.OutputFileName := 'f:\DATANET\PDF\'+cNotaIni+' A '+cNotaFin+'.PDF';
 
-        if DirectoryExists('f:\datanet') then
-          RvSystemDANFE.OutputFileName := 'f:\DATANET\PDF\'+cNotaIni+' A '+cNotaFin+'.PDF';
+      if DirectoryExists('g:\datanet') then
+        RvSystemDANFE.OutputFileName := 'g:\DATANET\PDF\'+cNotaIni+' A '+cNotaFin+'.PDF';
+    end;
 
-        if DirectoryExists('g:\datanet') then
-          RvSystemDANFE.OutputFileName := 'g:\DATANET\PDF\'+cNotaIni+' A '+cNotaFin+'.PDF';
-      end;
-    
-    DM.ATCadPd1.DisableControls;
-    DM.ATCadPd2.DisableControls;
-
+  DM.ATCadPd1.DisableControls;
+  DM.ATCadPd2.DisableControls;
 end;
 
 function TFormEnviaImprime.natureza(nNatope: Real): string;
