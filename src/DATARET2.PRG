@@ -116,7 +116,7 @@ EndIf
 EMP->( dbGotop() )
 If Empty(EMP->NUMLOTBAI) .or. EMP->NUMLOTBAI == "999"
   If EMP->( R_LOCK() )
-    EMP->NUMLOTBAI := "000"
+    EMP->NUMLOTBAI := "499"
     EMP->( UN_LOCK() )
   EndIf
 EndIf

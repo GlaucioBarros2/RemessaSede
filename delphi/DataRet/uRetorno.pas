@@ -788,9 +788,9 @@ begin
       if (cNum = '') or (cNum = '999') then
       begin
         FDM.ATEmp.Edit;
-        FDM.ATEmp.FieldByName('NUMLOTBAI').AsString := '000';
+        FDM.ATEmp.FieldByName('NUMLOTBAI').AsString := '499';
         FDM.ATEmp.Post;
-        cNum := '000';
+        cNum := '499';
       end;
       cNumLote := StrZero(StrToIntDef(cNum, 0) + 1, 3);
 

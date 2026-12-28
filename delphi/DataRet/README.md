@@ -27,7 +27,7 @@ Mesmas regras e mesmas posições do CNAB240 do DATARET2:
 3. Gera **`LOTBAIXA.nnn`** (DBF) em `PastaDados` com os títulos
    liquidados cuja situação é `AB`, `PC` ou `PB`, mais o registro de capa
    (1º registro, deletado) — mesma estrutura do Clipper.
-4. Soma 1 em `SACADEMP->NUMLOTBAI` (volta a 000 ao chegar em 999).
+4. Soma 1 em `SACADEMP->NUMLOTBAI` (se estiver em branco ou em 999, reinicia em 499, ou seja, o próximo lote é o 500).
 5. Renomeia o retorno para `.XXX` (se já existir um `.XXX` igual, usa
    `_1`, `_2`… em vez de apagar).
 
